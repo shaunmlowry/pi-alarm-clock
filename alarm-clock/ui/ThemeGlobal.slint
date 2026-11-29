@@ -106,4 +106,10 @@ export global ThemeGlobal {
     // Volume / brightness slider values (0..=100).
     in-out property <int> quick-volume: 50;
     in-out property <int> quick-brightness: 60;
+
+    // ── Display "screen off most of the time" mode ───────────────────
+    // When true the display is off except during a touch-wake.
+    in-out property <bool> display-always-off: false;
+    // Brightness cap applied while woken during the bedtime window (0..=100).
+    in-out property <int> bedtime-max-brightness: 20;
 }

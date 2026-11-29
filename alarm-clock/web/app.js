@@ -98,8 +98,10 @@ function renderConfig() {
             <button id="saveThemeBtn">Save Theme</button>
         </section>
         <section>
-            <h2>Display Brightness Floor</h2>
-            <input id="brightnessFloor" type="range" min="0" max="100" value="10">
+            <h2>Display</h2>
+            <label>Brightness Floor <input id="brightnessFloor" type="range" min="0" max="100" value="10"></label>
+            <label>Bedtime Brightness <input id="bedtimeMaxBrightness" type="range" min="0" max="100" value="20"></label>
+            <label><input id="displayAlwaysOff" type="checkbox"> Screen off most of the time (light only on touch)</label>
             <button id="saveBrightnessBtn">Save</button>
         </section>
         <section id="calendarsSection">
@@ -182,7 +184,11 @@ function renderConfig() {
     };
 
     document.getElementById('saveBrightnessBtn').onclick = async () => {
-        await api('PUT', '/display', { brightness_floor: parseInt(document.getElementById('brightnessFloor').value, 10) });
+        await api('PUT', '/display', {
+            brightness_floor: parseInt(document.getElementById('brightnessFloor').value, 10),
+            bedtime_max_brightness: parseInt(document.getElementById('bedtimeMaxBrightness').value, 10),
+            always_off: document.getElementById('displayAlwaysOff').checked,
+        });
     };
 
     let pairPoll = null;
@@ -266,6 +272,24 @@ function renderConfig() {
 
     loadAlarms();
     loadFavorites();
+    loadDisplay();
+}
+
+async function loadDisplay() {
+    try {
+        const d = await api('GET', '/display');
+        if (typeof d.brightness_floor === 'number') {
+            document.getElementById('brightnessFloor').value = d.brightness_floor;
+        }
+        if (typeof d.bedtime_max_brightness === 'number') {
+            document.getElementById('bedtimeMaxBrightness').value = d.bedtime_max_brightness;
+        }
+        if (typeof d.always_off === 'boolean') {
+            document.getElementById('displayAlwaysOff').checked = d.always_off;
+        }
+    } catch (e) {
+        // Non-fatal: controls keep their defaults.
+    }
 }
 
 async function loadAlarms() {

@@ -10,8 +10,8 @@
 //! config operations route through main via `WebCmd` with oneshot replies.
 
 use crate::alarm_store::{Alarm, CalendarSource};
-use crate::media::Favorite;
 use crate::display::BedtimeConfig;
+use crate::media::Favorite;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio::sync::{oneshot, RwLock};
@@ -96,9 +96,12 @@ pub enum WebCmd {
         reply: oneshot::Sender<WebReply>,
     },
 
-    /// Set display brightness floor
+    /// Update display settings. Fields are optional so a client may update
+    /// any subset; `None` means "leave unchanged".
     SetDisplay {
-        brightness_floor: u8,
+        brightness_floor: Option<u8>,
+        always_off: Option<bool>,
+        bedtime_max_brightness: Option<u8>,
         reply: oneshot::Sender<WebReply>,
     },
 
@@ -111,6 +114,9 @@ pub enum WebCmd {
     /// Read the current bearer token from main (used to initialise the web
     /// server's cached token at startup without touching `secrets.json`).
     GetToken { reply: oneshot::Sender<WebReply> },
+
+    /// Read the current display settings from main.
+    GetDisplay { reply: oneshot::Sender<WebReply> },
 }
 
 impl WebCmd {
@@ -137,6 +143,7 @@ impl WebCmd {
             WebCmd::Pair { reply } => reply,
             WebCmd::Revoke { reply } => reply,
             WebCmd::GetToken { reply } => reply,
+            WebCmd::GetDisplay { reply } => reply,
         }
     }
 }
@@ -148,24 +155,16 @@ impl WebCmd {
 #[serde(tag = "status")]
 pub enum WebReply {
     /// Successful alarm list
-    Alarms {
-        alarms: Vec<Alarm>,
-    },
+    Alarms { alarms: Vec<Alarm> },
 
     /// Successful favorite list
-    Favorites {
-        favorites: Vec<Favorite>,
-    },
+    Favorites { favorites: Vec<Favorite> },
 
     /// Successful calendar list
-    Calendars {
-        calendars: Vec<CalendarSource>,
-    },
+    Calendars { calendars: Vec<CalendarSource> },
 
     /// Successful discovered Google calendar list (from the user's account)
-    DiscoveredCalendars {
-        calendars: Vec<(String, String)>,
-    },
+    DiscoveredCalendars { calendars: Vec<(String, String)> },
 
     /// Device-flow pairing device code (web-initiated pairing). The web client
     /// displays `verification_url` + `user_code` for the user to consent.
@@ -188,17 +187,20 @@ pub enum WebReply {
     },
 
     /// Current bearer token (reply to `GetToken`)
-    Token {
-        bearer_token: Option<String>,
+    Token { bearer_token: Option<String> },
+
+    /// Current display settings (reply to `GetDisplay`)
+    Display {
+        brightness_floor: u8,
+        always_off: bool,
+        bedtime_max_brightness: u8,
     },
 
     /// Generic success (for operations that don't return data)
     Success,
 
     /// Operation failed
-    Error {
-        message: String,
-    },
+    Error { message: String },
 }
 
 // ── Web server state ────────────────────────────────────────────────────────
@@ -234,46 +236,66 @@ impl WebCommandSender {
         // Inject the oneshot sender into the command
         let cmd = match cmd {
             WebCmd::ListAlarms { reply: _ } => WebCmd::ListAlarms { reply: reply_tx },
-            WebCmd::UpsertAlarm { alarm, .. } => WebCmd::UpsertAlarm { alarm, reply: reply_tx },
-            WebCmd::DeleteAlarm { alarm_id, .. } => {
-                WebCmd::DeleteAlarm { alarm_id, reply: reply_tx }
-            }
+            WebCmd::UpsertAlarm { alarm, .. } => WebCmd::UpsertAlarm {
+                alarm,
+                reply: reply_tx,
+            },
+            WebCmd::DeleteAlarm { alarm_id, .. } => WebCmd::DeleteAlarm {
+                alarm_id,
+                reply: reply_tx,
+            },
             WebCmd::ListFavorites { reply: _ } => WebCmd::ListFavorites { reply: reply_tx },
-            WebCmd::UpsertFavorite { favorite, .. } => {
-                WebCmd::UpsertFavorite { favorite, reply: reply_tx }
-            }
-            WebCmd::DeleteFavorite { favorite_id, .. } => {
-                WebCmd::DeleteFavorite { favorite_id, reply: reply_tx }
-            }
+            WebCmd::UpsertFavorite { favorite, .. } => WebCmd::UpsertFavorite {
+                favorite,
+                reply: reply_tx,
+            },
+            WebCmd::DeleteFavorite { favorite_id, .. } => WebCmd::DeleteFavorite {
+                favorite_id,
+                reply: reply_tx,
+            },
             WebCmd::ListCalendars { reply: _ } => WebCmd::ListCalendars { reply: reply_tx },
-            WebCmd::UpsertCalendar { calendar, .. } => {
-                WebCmd::UpsertCalendar { calendar, reply: reply_tx }
-            }
-            WebCmd::DeleteCalendar { google_calendar_id, .. } => {
-                WebCmd::DeleteCalendar { google_calendar_id, reply: reply_tx }
-            }
-            WebCmd::DiscoverCalendars { reply: _ } => {
-                WebCmd::DiscoverCalendars { reply: reply_tx }
-            }
-            WebCmd::PairCalendar { reply: _ } => {
-                WebCmd::PairCalendar { reply: reply_tx }
-            }
+            WebCmd::UpsertCalendar { calendar, .. } => WebCmd::UpsertCalendar {
+                calendar,
+                reply: reply_tx,
+            },
+            WebCmd::DeleteCalendar {
+                google_calendar_id, ..
+            } => WebCmd::DeleteCalendar {
+                google_calendar_id,
+                reply: reply_tx,
+            },
+            WebCmd::DiscoverCalendars { reply: _ } => WebCmd::DiscoverCalendars { reply: reply_tx },
+            WebCmd::PairCalendar { reply: _ } => WebCmd::PairCalendar { reply: reply_tx },
             WebCmd::CalendarPairStatus { reply: _ } => {
                 WebCmd::CalendarPairStatus { reply: reply_tx }
             }
-            WebCmd::SetWeatherCity { city, .. } => {
-                WebCmd::SetWeatherCity { city, reply: reply_tx }
-            }
-            WebCmd::SetBedtime { config, .. } => {
-                WebCmd::SetBedtime { config, reply: reply_tx }
-            }
-            WebCmd::SetTheme { theme, .. } => WebCmd::SetTheme { theme, reply: reply_tx },
-            WebCmd::SetDisplay { brightness_floor, .. } => {
-                WebCmd::SetDisplay { brightness_floor, reply: reply_tx }
-            }
+            WebCmd::SetWeatherCity { city, .. } => WebCmd::SetWeatherCity {
+                city,
+                reply: reply_tx,
+            },
+            WebCmd::SetBedtime { config, .. } => WebCmd::SetBedtime {
+                config,
+                reply: reply_tx,
+            },
+            WebCmd::SetTheme { theme, .. } => WebCmd::SetTheme {
+                theme,
+                reply: reply_tx,
+            },
+            WebCmd::SetDisplay {
+                brightness_floor,
+                always_off,
+                bedtime_max_brightness,
+                ..
+            } => WebCmd::SetDisplay {
+                brightness_floor,
+                always_off,
+                bedtime_max_brightness,
+                reply: reply_tx,
+            },
             WebCmd::Pair { reply: _ } => WebCmd::Pair { reply: reply_tx },
             WebCmd::Revoke { reply: _ } => WebCmd::Revoke { reply: reply_tx },
             WebCmd::GetToken { reply: _ } => WebCmd::GetToken { reply: reply_tx },
+            WebCmd::GetDisplay { reply: _ } => WebCmd::GetDisplay { reply: reply_tx },
         };
 
         // Send command to main
@@ -312,7 +334,10 @@ impl WebCommandSender {
     /// Non-blocking send of a `WebCmd`, used by UI callbacks that run outside
     /// the async handler path (e.g. the Pi "Pair Web" button). Returns an error
     /// if the channel is full or closed.
-    pub fn try_send(&self, cmd: WebCmd) -> Result<(), tokio::sync::mpsc::error::TrySendError<WebCmd>> {
+    pub fn try_send(
+        &self,
+        cmd: WebCmd,
+    ) -> Result<(), tokio::sync::mpsc::error::TrySendError<WebCmd>> {
         self.sender.try_send(cmd)
     }
 }
@@ -323,10 +348,7 @@ impl WebCommandSender {
 const WEB_CMD_CHANNEL_CAPACITY: usize = 32;
 
 /// Create a web command channel pair
-pub fn create_web_channels() -> (
-    WebCommandSender,
-    tokio::sync::mpsc::Receiver<WebCmd>,
-) {
+pub fn create_web_channels() -> (WebCommandSender, tokio::sync::mpsc::Receiver<WebCmd>) {
     let (tx, rx) = tokio::sync::mpsc::channel(WEB_CMD_CHANNEL_CAPACITY);
     (WebCommandSender::new(tx), rx)
 }
@@ -505,7 +527,10 @@ pub fn web_routes(state: WebCommandSender) -> Router {
         .route("/api/alarms", get(list_alarms).post(create_alarm))
         .route("/api/alarms/{id}", put(update_alarm).delete(delete_alarm))
         .route("/api/favorites", get(list_favorites).post(create_favorite))
-        .route("/api/favorites/{id}", put(update_favorite).delete(delete_favorite))
+        .route(
+            "/api/favorites/{id}",
+            put(update_favorite).delete(delete_favorite),
+        )
         .route("/api/calendars", get(list_calendars).post(create_calendar))
         .route("/api/calendars/discover", post(discover_calendars))
         .route("/api/calendars/pair", post(pair_calendar))
@@ -514,7 +539,7 @@ pub fn web_routes(state: WebCommandSender) -> Router {
         .route("/api/weather-city", put(set_weather_city))
         .route("/api/bedtime", put(set_bedtime))
         .route("/api/theme", put(set_theme))
-        .route("/api/display", put(set_display))
+        .route("/api/display", get(get_display).put(set_display))
         .route("/api/revoke", delete(revoke))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth))
         .with_state(state.clone());
@@ -552,12 +577,26 @@ async fn require_auth(
 
 async fn list_alarms(State(sender): State<WebCommandSender>) -> impl IntoResponse {
     let (reply_tx, reply_rx) = oneshot::channel();
-    match sender.sender.send(WebCmd::ListAlarms { reply: reply_tx }).await {
+    match sender
+        .sender
+        .send(WebCmd::ListAlarms { reply: reply_tx })
+        .await
+    {
         Ok(()) => match reply_rx.await {
             Ok(reply) => (StatusCode::OK, Json(reply)),
-            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(WebReply::Error { message: e.to_string() })),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(WebReply::Error {
+                    message: e.to_string(),
+                }),
+            ),
         },
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(WebReply::Error { message: e.to_string() })),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(WebReply::Error {
+                message: e.to_string(),
+            }),
+        ),
     }
 }
 
@@ -567,12 +606,29 @@ async fn create_alarm(
 ) -> impl IntoResponse {
     let alarm: Alarm = dto.into();
     let (reply_tx, reply_rx) = oneshot::channel();
-    match sender.sender.send(WebCmd::UpsertAlarm { alarm, reply: reply_tx }).await {
+    match sender
+        .sender
+        .send(WebCmd::UpsertAlarm {
+            alarm,
+            reply: reply_tx,
+        })
+        .await
+    {
         Ok(()) => match reply_rx.await {
             Ok(reply) => (StatusCode::CREATED, Json(reply)),
-            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(WebReply::Error { message: e.to_string() })),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(WebReply::Error {
+                    message: e.to_string(),
+                }),
+            ),
         },
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(WebReply::Error { message: e.to_string() })),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(WebReply::Error {
+                message: e.to_string(),
+            }),
+        ),
     }
 }
 
@@ -583,12 +639,29 @@ async fn update_alarm(
 ) -> impl IntoResponse {
     let alarm: Alarm = dto.into();
     let (reply_tx, reply_rx) = oneshot::channel();
-    match sender.sender.send(WebCmd::UpsertAlarm { alarm, reply: reply_tx }).await {
+    match sender
+        .sender
+        .send(WebCmd::UpsertAlarm {
+            alarm,
+            reply: reply_tx,
+        })
+        .await
+    {
         Ok(()) => match reply_rx.await {
             Ok(reply) => (StatusCode::OK, Json(reply)),
-            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(WebReply::Error { message: e.to_string() })),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(WebReply::Error {
+                    message: e.to_string(),
+                }),
+            ),
         },
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(WebReply::Error { message: e.to_string() })),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(WebReply::Error {
+                message: e.to_string(),
+            }),
+        ),
     }
 }
 
@@ -597,23 +670,54 @@ async fn delete_alarm(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let (reply_tx, reply_rx) = oneshot::channel();
-    match sender.sender.send(WebCmd::DeleteAlarm { alarm_id: id, reply: reply_tx }).await {
+    match sender
+        .sender
+        .send(WebCmd::DeleteAlarm {
+            alarm_id: id,
+            reply: reply_tx,
+        })
+        .await
+    {
         Ok(()) => match reply_rx.await {
             Ok(reply) => (StatusCode::OK, Json(reply)),
-            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(WebReply::Error { message: e.to_string() })),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(WebReply::Error {
+                    message: e.to_string(),
+                }),
+            ),
         },
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(WebReply::Error { message: e.to_string() })),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(WebReply::Error {
+                message: e.to_string(),
+            }),
+        ),
     }
 }
 
 async fn list_favorites(State(sender): State<WebCommandSender>) -> impl IntoResponse {
     let (reply_tx, reply_rx) = oneshot::channel();
-    match sender.sender.send(WebCmd::ListFavorites { reply: reply_tx }).await {
+    match sender
+        .sender
+        .send(WebCmd::ListFavorites { reply: reply_tx })
+        .await
+    {
         Ok(()) => match reply_rx.await {
             Ok(reply) => (StatusCode::OK, Json(reply)),
-            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(WebReply::Error { message: e.to_string() })),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(WebReply::Error {
+                    message: e.to_string(),
+                }),
+            ),
         },
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(WebReply::Error { message: e.to_string() })),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(WebReply::Error {
+                message: e.to_string(),
+            }),
+        ),
     }
 }
 
@@ -623,12 +727,29 @@ async fn create_favorite(
 ) -> impl IntoResponse {
     let fav: Favorite = dto.into();
     let (reply_tx, reply_rx) = oneshot::channel();
-    match sender.sender.send(WebCmd::UpsertFavorite { favorite: fav, reply: reply_tx }).await {
+    match sender
+        .sender
+        .send(WebCmd::UpsertFavorite {
+            favorite: fav,
+            reply: reply_tx,
+        })
+        .await
+    {
         Ok(()) => match reply_rx.await {
             Ok(reply) => (StatusCode::CREATED, Json(reply)),
-            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(WebReply::Error { message: e.to_string() })),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(WebReply::Error {
+                    message: e.to_string(),
+                }),
+            ),
         },
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(WebReply::Error { message: e.to_string() })),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(WebReply::Error {
+                message: e.to_string(),
+            }),
+        ),
     }
 }
 
@@ -639,12 +760,29 @@ async fn update_favorite(
 ) -> impl IntoResponse {
     let fav: Favorite = dto.into();
     let (reply_tx, reply_rx) = oneshot::channel();
-    match sender.sender.send(WebCmd::UpsertFavorite { favorite: fav, reply: reply_tx }).await {
+    match sender
+        .sender
+        .send(WebCmd::UpsertFavorite {
+            favorite: fav,
+            reply: reply_tx,
+        })
+        .await
+    {
         Ok(()) => match reply_rx.await {
             Ok(reply) => (StatusCode::OK, Json(reply)),
-            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(WebReply::Error { message: e.to_string() })),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(WebReply::Error {
+                    message: e.to_string(),
+                }),
+            ),
         },
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(WebReply::Error { message: e.to_string() })),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(WebReply::Error {
+                message: e.to_string(),
+            }),
+        ),
     }
 }
 
@@ -653,34 +791,79 @@ async fn delete_favorite(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let (reply_tx, reply_rx) = oneshot::channel();
-    match sender.sender.send(WebCmd::DeleteFavorite { favorite_id: id, reply: reply_tx }).await {
+    match sender
+        .sender
+        .send(WebCmd::DeleteFavorite {
+            favorite_id: id,
+            reply: reply_tx,
+        })
+        .await
+    {
         Ok(()) => match reply_rx.await {
             Ok(reply) => (StatusCode::OK, Json(reply)),
-            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(WebReply::Error { message: e.to_string() })),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(WebReply::Error {
+                    message: e.to_string(),
+                }),
+            ),
         },
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(WebReply::Error { message: e.to_string() })),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(WebReply::Error {
+                message: e.to_string(),
+            }),
+        ),
     }
 }
 
 async fn list_calendars(State(sender): State<WebCommandSender>) -> impl IntoResponse {
     let (reply_tx, reply_rx) = oneshot::channel();
-    match sender.sender.send(WebCmd::ListCalendars { reply: reply_tx }).await {
+    match sender
+        .sender
+        .send(WebCmd::ListCalendars { reply: reply_tx })
+        .await
+    {
         Ok(()) => match reply_rx.await {
             Ok(reply) => (StatusCode::OK, Json(reply)),
-            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(WebReply::Error { message: e.to_string() })),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(WebReply::Error {
+                    message: e.to_string(),
+                }),
+            ),
         },
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(WebReply::Error { message: e.to_string() })),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(WebReply::Error {
+                message: e.to_string(),
+            }),
+        ),
     }
 }
 
 async fn discover_calendars(State(sender): State<WebCommandSender>) -> impl IntoResponse {
     let (reply_tx, reply_rx) = oneshot::channel();
-    match sender.sender.send(WebCmd::DiscoverCalendars { reply: reply_tx }).await {
+    match sender
+        .sender
+        .send(WebCmd::DiscoverCalendars { reply: reply_tx })
+        .await
+    {
         Ok(()) => match reply_rx.await {
             Ok(reply) => (StatusCode::OK, Json(reply)),
-            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(WebReply::Error { message: e.to_string() })),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(WebReply::Error {
+                    message: e.to_string(),
+                }),
+            ),
         },
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(WebReply::Error { message: e.to_string() })),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(WebReply::Error {
+                message: e.to_string(),
+            }),
+        ),
     }
 }
 
@@ -691,17 +874,36 @@ async fn create_calendar(
     if dto.google_calendar_id.trim().is_empty() || dto.display_name.trim().is_empty() {
         return (
             StatusCode::BAD_REQUEST,
-            Json(WebReply::Error { message: "google_calendar_id and display_name are required".into() }),
+            Json(WebReply::Error {
+                message: "google_calendar_id and display_name are required".into(),
+            }),
         );
     }
     let cal: CalendarSource = dto.into();
     let (reply_tx, reply_rx) = oneshot::channel();
-    match sender.sender.send(WebCmd::UpsertCalendar { calendar: cal, reply: reply_tx }).await {
+    match sender
+        .sender
+        .send(WebCmd::UpsertCalendar {
+            calendar: cal,
+            reply: reply_tx,
+        })
+        .await
+    {
         Ok(()) => match reply_rx.await {
             Ok(reply) => (StatusCode::CREATED, Json(reply)),
-            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(WebReply::Error { message: e.to_string() })),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(WebReply::Error {
+                    message: e.to_string(),
+                }),
+            ),
         },
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(WebReply::Error { message: e.to_string() })),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(WebReply::Error {
+                message: e.to_string(),
+            }),
+        ),
     }
 }
 
@@ -710,34 +912,79 @@ async fn delete_calendar(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let (reply_tx, reply_rx) = oneshot::channel();
-    match sender.sender.send(WebCmd::DeleteCalendar { google_calendar_id: id, reply: reply_tx }).await {
+    match sender
+        .sender
+        .send(WebCmd::DeleteCalendar {
+            google_calendar_id: id,
+            reply: reply_tx,
+        })
+        .await
+    {
         Ok(()) => match reply_rx.await {
             Ok(reply) => (StatusCode::OK, Json(reply)),
-            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(WebReply::Error { message: e.to_string() })),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(WebReply::Error {
+                    message: e.to_string(),
+                }),
+            ),
         },
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(WebReply::Error { message: e.to_string() })),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(WebReply::Error {
+                message: e.to_string(),
+            }),
+        ),
     }
 }
 
 async fn pair_calendar(State(sender): State<WebCommandSender>) -> impl IntoResponse {
     let (reply_tx, reply_rx) = oneshot::channel();
-    match sender.sender.send(WebCmd::PairCalendar { reply: reply_tx }).await {
+    match sender
+        .sender
+        .send(WebCmd::PairCalendar { reply: reply_tx })
+        .await
+    {
         Ok(()) => match reply_rx.await {
             Ok(reply) => (StatusCode::OK, Json(reply)),
-            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(WebReply::Error { message: e.to_string() })),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(WebReply::Error {
+                    message: e.to_string(),
+                }),
+            ),
         },
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(WebReply::Error { message: e.to_string() })),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(WebReply::Error {
+                message: e.to_string(),
+            }),
+        ),
     }
 }
 
 async fn calendar_pair_status(State(sender): State<WebCommandSender>) -> impl IntoResponse {
     let (reply_tx, reply_rx) = oneshot::channel();
-    match sender.sender.send(WebCmd::CalendarPairStatus { reply: reply_tx }).await {
+    match sender
+        .sender
+        .send(WebCmd::CalendarPairStatus { reply: reply_tx })
+        .await
+    {
         Ok(()) => match reply_rx.await {
             Ok(reply) => (StatusCode::OK, Json(reply)),
-            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(WebReply::Error { message: e.to_string() })),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(WebReply::Error {
+                    message: e.to_string(),
+                }),
+            ),
         },
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(WebReply::Error { message: e.to_string() })),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(WebReply::Error {
+                message: e.to_string(),
+            }),
+        ),
     }
 }
 
@@ -745,14 +992,35 @@ async fn set_weather_city(
     State(sender): State<WebCommandSender>,
     JsonExtractor(body): JsonExtractor<serde_json::Value>,
 ) -> impl IntoResponse {
-    let city = body.get("city").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let city = body
+        .get("city")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     let (reply_tx, reply_rx) = oneshot::channel();
-    match sender.sender.send(WebCmd::SetWeatherCity { city, reply: reply_tx }).await {
+    match sender
+        .sender
+        .send(WebCmd::SetWeatherCity {
+            city,
+            reply: reply_tx,
+        })
+        .await
+    {
         Ok(()) => match reply_rx.await {
             Ok(reply) => (StatusCode::OK, Json(reply)),
-            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(WebReply::Error { message: e.to_string() })),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(WebReply::Error {
+                    message: e.to_string(),
+                }),
+            ),
         },
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(WebReply::Error { message: e.to_string() })),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(WebReply::Error {
+                message: e.to_string(),
+            }),
+        ),
     }
 }
 
@@ -775,12 +1043,29 @@ async fn set_bedtime(
         },
     };
     let (reply_tx, reply_rx) = oneshot::channel();
-    match sender.sender.send(WebCmd::SetBedtime { config, reply: reply_tx }).await {
+    match sender
+        .sender
+        .send(WebCmd::SetBedtime {
+            config,
+            reply: reply_tx,
+        })
+        .await
+    {
         Ok(()) => match reply_rx.await {
             Ok(reply) => (StatusCode::OK, Json(reply)),
-            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(WebReply::Error { message: e.to_string() })),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(WebReply::Error {
+                    message: e.to_string(),
+                }),
+            ),
         },
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(WebReply::Error { message: e.to_string() })),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(WebReply::Error {
+                message: e.to_string(),
+            }),
+        ),
     }
 }
 
@@ -788,14 +1073,60 @@ async fn set_theme(
     State(sender): State<WebCommandSender>,
     JsonExtractor(body): JsonExtractor<serde_json::Value>,
 ) -> impl IntoResponse {
-    let theme = body.get("theme").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let theme = body
+        .get("theme")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     let (reply_tx, reply_rx) = oneshot::channel();
-    match sender.sender.send(WebCmd::SetTheme { theme, reply: reply_tx }).await {
+    match sender
+        .sender
+        .send(WebCmd::SetTheme {
+            theme,
+            reply: reply_tx,
+        })
+        .await
+    {
         Ok(()) => match reply_rx.await {
             Ok(reply) => (StatusCode::OK, Json(reply)),
-            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(WebReply::Error { message: e.to_string() })),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(WebReply::Error {
+                    message: e.to_string(),
+                }),
+            ),
         },
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(WebReply::Error { message: e.to_string() })),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(WebReply::Error {
+                message: e.to_string(),
+            }),
+        ),
+    }
+}
+
+async fn get_display(State(sender): State<WebCommandSender>) -> impl IntoResponse {
+    let (reply_tx, reply_rx) = oneshot::channel();
+    match sender
+        .sender
+        .send(WebCmd::GetDisplay { reply: reply_tx })
+        .await
+    {
+        Ok(()) => match reply_rx.await {
+            Ok(reply) => (StatusCode::OK, Json(reply)),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(WebReply::Error {
+                    message: e.to_string(),
+                }),
+            ),
+        },
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(WebReply::Error {
+                message: e.to_string(),
+            }),
+        ),
     }
 }
 
@@ -803,14 +1134,41 @@ async fn set_display(
     State(sender): State<WebCommandSender>,
     JsonExtractor(body): JsonExtractor<serde_json::Value>,
 ) -> impl IntoResponse {
-    let brightness_floor = body.get("brightness_floor").and_then(|v| v.as_u64()).unwrap_or(50) as u8;
+    let brightness_floor = body
+        .get("brightness_floor")
+        .and_then(|v| v.as_u64())
+        .map(|v| v.min(100) as u8);
+    let always_off = body.get("always_off").and_then(|v| v.as_bool());
+    let bedtime_max_brightness = body
+        .get("bedtime_max_brightness")
+        .and_then(|v| v.as_u64())
+        .map(|v| v.min(100) as u8);
     let (reply_tx, reply_rx) = oneshot::channel();
-    match sender.sender.send(WebCmd::SetDisplay { brightness_floor, reply: reply_tx }).await {
+    match sender
+        .sender
+        .send(WebCmd::SetDisplay {
+            brightness_floor,
+            always_off,
+            bedtime_max_brightness,
+            reply: reply_tx,
+        })
+        .await
+    {
         Ok(()) => match reply_rx.await {
             Ok(reply) => (StatusCode::OK, Json(reply)),
-            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(WebReply::Error { message: e.to_string() })),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(WebReply::Error {
+                    message: e.to_string(),
+                }),
+            ),
         },
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(WebReply::Error { message: e.to_string() })),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(WebReply::Error {
+                message: e.to_string(),
+            }),
+        ),
     }
 }
 
@@ -818,14 +1176,33 @@ async fn pair(State(sender): State<WebCommandSender>) -> impl IntoResponse {
     let (reply_tx, reply_rx) = oneshot::channel();
     match sender.sender.send(WebCmd::Pair { reply: reply_tx }).await {
         Ok(()) => match reply_rx.await {
-            Ok(WebReply::PairSuccess { bearer_token, fingerprint }) => {
+            Ok(WebReply::PairSuccess {
+                bearer_token,
+                fingerprint,
+            }) => {
                 sender.set_bearer_token(bearer_token.clone()).await;
-                (StatusCode::OK, Json(WebReply::PairSuccess { bearer_token, fingerprint }))
+                (
+                    StatusCode::OK,
+                    Json(WebReply::PairSuccess {
+                        bearer_token,
+                        fingerprint,
+                    }),
+                )
             }
             Ok(reply) => (StatusCode::OK, Json(reply)),
-            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(WebReply::Error { message: e.to_string() })),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(WebReply::Error {
+                    message: e.to_string(),
+                }),
+            ),
         },
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(WebReply::Error { message: e.to_string() })),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(WebReply::Error {
+                message: e.to_string(),
+            }),
+        ),
     }
 }
 
@@ -837,9 +1214,19 @@ async fn revoke(State(sender): State<WebCommandSender>) -> impl IntoResponse {
                 sender.clear_bearer_token().await;
                 (StatusCode::OK, Json(reply))
             }
-            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(WebReply::Error { message: e.to_string() })),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(WebReply::Error {
+                    message: e.to_string(),
+                }),
+            ),
         },
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(WebReply::Error { message: e.to_string() })),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(WebReply::Error {
+                message: e.to_string(),
+            }),
+        ),
     }
 }
 
@@ -856,7 +1243,10 @@ async fn serve_index() -> impl IntoResponse {
 async fn serve_app_js() -> impl IntoResponse {
     (
         StatusCode::OK,
-        [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
+        [(
+            header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
         include_str!("../web/app.js"),
     )
 }
@@ -871,7 +1261,10 @@ async fn serve_app_js() -> impl IntoResponse {
 /// LAN being the trust boundary plus browser trust-on-first-use for the
 /// self-signed certificate.
 pub fn pairing_url(host: &str, port: u16, token: &str, fingerprint: &str) -> String {
-    format!("https://{}:{}/#token={}&fp={}", host, port, token, fingerprint)
+    format!(
+        "https://{}:{}/#token={}&fp={}",
+        host, port, token, fingerprint
+    )
 }
 
 /// Generate a new random bearer token.
@@ -910,8 +1303,10 @@ pub async fn serve_axum(
     tls_cert: crate::web::tls::TlsCert,
     shutdown: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<(), String> {
-    let rustls_config = crate::web::tls::rustls_server_config(&tls_cert.cert_pem, &tls_cert.key_pem)?;
-    let tls_config = axum_server::tls_rustls::RustlsConfig::from_config(std::sync::Arc::new(rustls_config));
+    let rustls_config =
+        crate::web::tls::rustls_server_config(&tls_cert.cert_pem, &tls_cert.key_pem)?;
+    let tls_config =
+        axum_server::tls_rustls::RustlsConfig::from_config(std::sync::Arc::new(rustls_config));
     let app = web_routes(sender);
     let handle = axum_server::Handle::new();
 
@@ -1089,7 +1484,12 @@ mod tests {
 
         let app = web_routes(sender);
         let response = app
-            .oneshot(Request::builder().uri("/api/alarms").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .uri("/api/alarms")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
 
@@ -1148,7 +1548,12 @@ mod tests {
 
         let app = web_routes(sender.clone());
         let response = app
-            .oneshot(Request::builder().uri("/api/pair").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .uri("/api/pair")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
 
@@ -1226,19 +1631,24 @@ mod tests {
         assert_eq!(index.status(), StatusCode::OK);
 
         let js = app
-            .oneshot(Request::builder().uri("/app.js").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .uri("/app.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(js.status(), StatusCode::OK);
-        assert_eq!(js.headers().get("content-type").unwrap(), "application/javascript; charset=utf-8");
+        assert_eq!(
+            js.headers().get("content-type").unwrap(),
+            "application/javascript; charset=utf-8"
+        );
     }
 
     #[tokio::test]
     async fn test_serve_axum_starts_over_tls() {
-        let dir = std::env::temp_dir().join(format!(
-            "alarm_axum_test_{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("alarm_axum_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let tls_cert = crate::web::tls::TlsCert::ensure(&dir).unwrap();
 
@@ -1257,9 +1667,8 @@ mod tests {
         let bind_addr = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
 
-        let server_task = tokio::spawn(async move {
-            serve_axum(bind_addr, sender, tls_cert, shutdown_rx).await
-        });
+        let server_task =
+            tokio::spawn(async move { serve_axum(bind_addr, sender, tls_cert, shutdown_rx).await });
 
         // Give the server a moment to bind, then request shutdown.
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;

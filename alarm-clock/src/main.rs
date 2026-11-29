@@ -14,8 +14,8 @@ mod channel;
 mod config;
 mod database;
 mod display;
-mod error;
 mod episode;
+mod error;
 mod media;
 mod qr;
 mod schedule;
@@ -31,7 +31,9 @@ mod web_config;
 /// Resolve bundled asset path to file:// URI at boot (slice 4a / D3).
 /// Converts "asset:beep.mp3" to "file:///path/to/assets/beep.mp3".
 fn resolve_bundled_beep_asset(data_dir: &str) -> Option<String> {
-    let asset_path = std::path::Path::new(data_dir).join("assets").join("beep.mp3");
+    let asset_path = std::path::Path::new(data_dir)
+        .join("assets")
+        .join("beep.mp3");
     if asset_path.exists() {
         Some(format!("file://{}", asset_path.display()))
     } else {
@@ -41,51 +43,54 @@ fn resolve_bundled_beep_asset(data_dir: &str) -> Option<String> {
 }
 
 use crate::alarm_store::{Alarm, AlarmStore};
-use crate::channel::{Cmd, CmdSender, Reply, MopidyEvent};
+use crate::channel::{Cmd, CmdSender, MopidyEvent, Reply};
 use crate::episode::{EpisodeController, MopidyControl, MopidySnapshot};
 use crate::scheduler::{
     AlarmSource, DueAlarm, EpisodeFsm, LocalClock, Scheduler, DEFAULT_TICK_INTERVAL,
 };
 // Weather domain lives in `weather.rs`; re-export its public types at the crate
 // root so `channel.rs` / `theme.rs` keep importing `crate::WeatherSnapshot`.
-pub use crate::weather::{WeatherRetryState, WeatherSnapshot, WeatherStore};
-use crate::weather::{
-    fetch_geocoding_data, fetch_weather_with_fallback, maybe_dispatch_weather, WEATHER_STEADY_INTERVAL,
-};
-use chrono::{DateTime, Local, Timelike, Utc};
-use mopidy_client::state::MopidyConnectionState;
-use rusqlite::Connection;
-use tokio::sync::mpsc as tokio_mpsc;
 use crate::config::Config;
 use crate::display::DisplayController;
 use crate::theme::ThemeController;
+use crate::weather::{
+    fetch_geocoding_data, fetch_weather_with_fallback, maybe_dispatch_weather,
+    WEATHER_STEADY_INTERVAL,
+};
+pub use crate::weather::{WeatherRetryState, WeatherSnapshot, WeatherStore};
+use chrono::{DateTime, Local, Timelike, Utc};
+use mopidy_client::state::MopidyConnectionState;
+use reqwest;
+use rusqlite::Connection;
 use slint::ComponentHandle;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
-use tokio::signal::unix::{SignalKind, signal as unix_signal};
+use tokio::signal::unix::{signal as unix_signal, SignalKind};
+use tokio::sync::mpsc as tokio_mpsc;
 use tokio::sync::mpsc;
 use tracing::{error, info, info_span, warn};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
-use reqwest;
 
 /// Shared slot holding the web reply sender for an in-flight calendar
 /// discovery (web `POST /api/calendars/discover`). Set by `dispatch_web_cmd`
 /// and consumed by the `Reply::CalendarList` drain arm, which ships the
 /// read-only list of the user's Google calendars back to the web client
 /// instead of auto-seeding them into the `calendars` table.
-static PENDING_DISCOVERY: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<crate::web_config::WebReply>>> =
-    std::sync::Mutex::new(None);
+static PENDING_DISCOVERY: std::sync::Mutex<
+    Option<tokio::sync::oneshot::Sender<crate::web_config::WebReply>>,
+> = std::sync::Mutex::new(None);
 
 /// Shared slot holding the web reply sender for an in-flight Google account
 /// pairing (web `POST /api/calendars/pair`). Set by `dispatch_web_cmd` and
 /// consumed by the `Reply::DeviceCode` drain arm, which ships the device code
 /// (verification URL + user code) back to the web client for the user to
 /// consent on another device.
-static PENDING_CALENDAR_PAIR: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<crate::web_config::WebReply>>> =
-    std::sync::Mutex::new(None);
+static PENDING_CALENDAR_PAIR: std::sync::Mutex<
+    Option<tokio::sync::oneshot::Sender<crate::web_config::WebReply>>,
+> = std::sync::Mutex::new(None);
 
 /// Tracks the progress of a web-initiated Google account pairing so the web
 /// client can poll `GET /api/calendars/pair/status` while the user consents.
@@ -261,8 +266,7 @@ impl CalendarState {
     }
     pub fn handle_failure(&mut self) {
         self.failure_count += 1;
-        let delay_secs =
-            std::cmp::min(60 * (1 << (self.failure_count - 1)), 60 * 16);
+        let delay_secs = std::cmp::min(60 * (1 << (self.failure_count - 1)), 60 * 16);
         self.next_retry =
             Some(std::time::Instant::now() + std::time::Duration::from_secs(delay_secs));
         self.fetch_in_flight = false;
@@ -308,11 +312,18 @@ fn maybe_dispatch_calendar_fetch(
     state: &Arc<Mutex<CalendarState>>,
 ) {
     // Refuse to dispatch if a fetch or pairing is already in flight.
-    if state.lock().map(|s| s.fetch_in_flight() || s.pairing_in_flight()).unwrap_or(false) {
+    if state
+        .lock()
+        .map(|s| s.fetch_in_flight() || s.pairing_in_flight())
+        .unwrap_or(false)
+    {
         return;
     }
     // Only dispatch when a fetch is actually due (steady cadence or retry).
-    let due = state.lock().map(|s| s.is_steady_due() || s.is_retry_due()).unwrap_or(false);
+    let due = state
+        .lock()
+        .map(|s| s.is_steady_due() || s.is_retry_due())
+        .unwrap_or(false);
     if !due {
         return;
     }
@@ -340,7 +351,9 @@ fn maybe_dispatch_calendar_fetch(
 
     // Read the configured CalendarSource list from SQLite.
     let calendars = match conn.lock() {
-        Ok(g) => crate::alarm_store::CalendarStore::new(&*g).list().unwrap_or_default(),
+        Ok(g) => crate::alarm_store::CalendarStore::new(&*g)
+            .list()
+            .unwrap_or_default(),
         Err(_) => return,
     };
     if calendars.is_empty() {
@@ -374,7 +387,6 @@ fn maybe_dispatch_calendar_fetch(
     }
 }
 
-
 // ── Episode-FSM Mopidy control (channel-backed, task 9.1) ────────────────────
 
 /// [`MopidyControl`] backed by the cross-thread `Cmd` channel.
@@ -400,12 +412,18 @@ pub struct ChannelMopidyControl {
 impl ChannelMopidyControl {
     /// Construct from the main-side command sender.
     pub fn new(cmd_tx: CmdSender) -> Self {
-        Self { cmd_tx, display: None }
+        Self {
+            cmd_tx,
+            display: None,
+        }
     }
 
     /// Construct with a display controller reference.
     pub fn new_with_display(cmd_tx: CmdSender, display: Arc<Mutex<DisplayController>>) -> Self {
-        Self { cmd_tx, display: Some(display) }
+        Self {
+            cmd_tx,
+            display: Some(display),
+        }
     }
 
     /// Fire-and-forget a Mopidy JSON-RPC call across the `Cmd` channel.
@@ -426,9 +444,7 @@ impl MopidyControl for ChannelMopidyControl {
     fn capture_snapshot(&self) -> MopidySnapshot {
         // Slice 1: snapshot reply correlation is not yet wired through the
         // dispatcher. Proceed with defaults (Mopidy-down path, task 6.1).
-        info!(
-            "capture_snapshot: returning defaults (snapshot reply correlation not yet wired)"
-        );
+        info!("capture_snapshot: returning defaults (snapshot reply correlation not yet wired)");
         MopidySnapshot::default()
     }
 
@@ -468,10 +484,16 @@ impl MopidyControl for ChannelMopidyControl {
         self.send_call("tracklist.set_repeat", serde_json::json!({ "repeat": on }));
     }
     fn tracklist_set_shuffle(&self, on: bool) {
-        self.send_call("tracklist.set_shuffle", serde_json::json!({ "shuffle": on }));
+        self.send_call(
+            "tracklist.set_shuffle",
+            serde_json::json!({ "shuffle": on }),
+        );
     }
     fn playback_set_volume(&self, volume: u8) {
-        self.send_call("playback.set_volume", serde_json::json!({ "volume": volume }));
+        self.send_call(
+            "playback.set_volume",
+            serde_json::json!({ "volume": volume }),
+        );
     }
 }
 
@@ -611,7 +633,12 @@ impl EpisodeFsmAdapter {
         display: Arc<Mutex<DisplayController>>,
         bundled_beep_path: Option<String>,
     ) -> Self {
-        Self { conn, episode, display, bundled_beep_path }
+        Self {
+            conn,
+            episode,
+            display,
+            bundled_beep_path,
+        }
     }
 
     /// Look up the alarm's `source_uri` / `max_volume` by id.
@@ -636,9 +663,8 @@ impl EpisodeFsm for EpisodeFsmAdapter {
         };
         // Slice 4: arm visual strobe if the alarm has visual config.
         if let Ok(mut dc) = self.display.lock() {
-            let visual_config = crate::display::VisualConfig::from_json(
-                alarm.visual_config.as_deref(),
-            );
+            let visual_config =
+                crate::display::VisualConfig::from_json(alarm.visual_config.as_deref());
             if visual_config.is_on() {
                 dc.arm_strobe(&visual_config, false);
             }
@@ -700,10 +726,7 @@ fn init_tracing() {
             tracing_subscriber::registry().with(jl).init();
         }
         Err(_) => {
-            tracing_subscriber::fmt()
-                .pretty()
-                .with_target(true)
-                .init();
+            tracing_subscriber::fmt().pretty().with_target(true).init();
         }
     }
 }
@@ -738,8 +761,8 @@ pub async fn command_dispatcher(
     weather_cfg: Arc<crate::config::WeatherConfig>,
 ) -> CmdLoopResult {
     // Set up signal listeners for SIGTERM (systemd stop) and SIGINT (Ctrl+C).
-    let mut sigterm = unix_signal(SignalKind::terminate())
-        .expect("failed to install SIGTERM handler");
+    let mut sigterm =
+        unix_signal(SignalKind::terminate()).expect("failed to install SIGTERM handler");
 
     loop {
         tokio::select! {
@@ -1215,7 +1238,7 @@ fn push_media_to_ui(
     conn: &SharedConnection,
     dc: &Arc<Mutex<DisplayController>>,
 ) {
-    use slint::{ModelRc, VecModel, SharedString};
+    use slint::{ModelRc, SharedString, VecModel};
 
     // Read favorites from the DB (Pi cap 8).
     let favorites: Vec<crate::media::Favorite> = conn
@@ -1223,8 +1246,10 @@ fn push_media_to_ui(
         .ok()
         .and_then(|g| crate::media::FavoriteStore::new(&*g).list().ok())
         .unwrap_or_default();
-    let capped: Vec<&crate::media::Favorite> =
-        favorites.iter().take(crate::media::FAVORITES_PI_CAP).collect();
+    let capped: Vec<&crate::media::Favorite> = favorites
+        .iter()
+        .take(crate::media::FAVORITES_PI_CAP)
+        .collect();
 
     // Cache the (cap-8) favorites list in MediaState so tap handlers can
     // resolve an index → favorite without a second DB read.
@@ -1265,9 +1290,9 @@ fn push_media_to_ui(
         let expanded_index = match &ms.expanded_feed_id {
             Some(id) => capped
                 .iter()
-            .position(|f| f.id == *id)
-            .map(|i| i as i32)
-            .unwrap_or(-1),
+                .position(|f| f.id == *id)
+                .map(|i| i as i32)
+                .unwrap_or(-1),
             None => -1,
         };
         global.set_media_expanded_index(expanded_index);
@@ -1298,6 +1323,8 @@ fn push_media_to_ui(
         if let Ok(dc) = dc.lock() {
             global.set_quick_volume(dc.current_brightness() as i32);
             global.set_quick_brightness(dc.current_brightness() as i32);
+            global.set_display_always_off(dc.always_off());
+            global.set_bedtime_max_brightness(dc.bedtime_max_brightness() as i32);
         }
     }
 
@@ -1404,70 +1431,85 @@ fn spawn_tokio_worker(cfg: WorkerConfig) -> JoinHandle<()> {
 
             info!("tokio worker runtime created on dedicated thread");
 
-            rt.block_on(async move {{
-                // ── Mopidy WS client (runs on the worker runtime) ────────────
-                //
-                // `MopidyWsClient::spawn` calls `tokio::spawn` internally, so it
-                // must run inside a runtime context — hence here, inside
-                // `block_on`, rather than on main.
-                let (mopidy_state_tx, mut mopidy_state_rx) =
-                    tokio_mpsc::channel::<MopidyConnectionState>(16);
-                let client: MopidyClient = Arc::new(mopidy_client::transport::MopidyWsClient::spawn(
-                    mopidy_ws_url,
-                    None, // use default backoff policy
-                    mopidy_event_tx,
-                    mopidy_reply_tx,
-                    mopidy_state_tx,
-                ));
+            rt.block_on(async move {
+                {
+                    // ── Mopidy WS client (runs on the worker runtime) ────────────
+                    //
+                    // `MopidyWsClient::spawn` calls `tokio::spawn` internally, so it
+                    // must run inside a runtime context — hence here, inside
+                    // `block_on`, rather than on main.
+                    let (mopidy_state_tx, mut mopidy_state_rx) =
+                        tokio_mpsc::channel::<MopidyConnectionState>(16);
+                    let client: MopidyClient =
+                        Arc::new(mopidy_client::transport::MopidyWsClient::spawn(
+                            mopidy_ws_url,
+                            None, // use default backoff policy
+                            mopidy_event_tx,
+                            mopidy_reply_tx,
+                            mopidy_state_tx,
+                        ));
 
-                // Task 4.3: Mopidy client state forwarding — spawn a background
-                // task that reads MopidyConnectionState transitions and forwards
-                // them through the Reply channel as Reply::MopidyConnectionState.
-                let reply_tx_forward = reply_tx.clone();
-                tokio::spawn(async move {{
-                    while let Some(state) = mopidy_state_rx.recv().await {{
-                        let _ = reply_tx_forward
-                            .send(Reply::MopidyConnectionState(state))
-                            .await;
-                    }}
-                }});
-
-                // Slice 8: start the embedded axum web config server over TLS.
-                let mut web_shutdown = None;
-                if let Some(tls_cert) = tls_cert {
-                    let (tx, rx) = tokio::sync::oneshot::channel();
-                    web_shutdown = Some(tx);
+                    // Task 4.3: Mopidy client state forwarding — spawn a background
+                    // task that reads MopidyConnectionState transitions and forwards
+                    // them through the Reply channel as Reply::MopidyConnectionState.
+                    let reply_tx_forward = reply_tx.clone();
                     tokio::spawn(async move {
-                        if let Err(e) = crate::web_config::serve_axum(axum_bind_addr, web_sender, tls_cert, rx).await {
-                            warn!(error = %e, "axum web server exited with error");
+                        {
+                            while let Some(state) = mopidy_state_rx.recv().await {
+                                {
+                                    let _ = reply_tx_forward
+                                        .send(Reply::MopidyConnectionState(state))
+                                        .await;
+                                }
+                            }
                         }
                     });
-                    info!(addr = %axum_bind_addr, "axum web server started over TLS");
-                } else {
-                    info!("TLS certificate unavailable — axum web server not started");
-                }
 
-                // Slice 8: advertise `pialarm.local` over mDNS.
-                let _mdns = match crate::web::mdns::advertise_pialarm_local(axum_bind_addr.port()) {
-                    Ok(daemon) => {
-                        info!("mDNS advertisement started for pialarm.local");
-                        Some(daemon)
+                    // Slice 8: start the embedded axum web config server over TLS.
+                    let mut web_shutdown = None;
+                    if let Some(tls_cert) = tls_cert {
+                        let (tx, rx) = tokio::sync::oneshot::channel();
+                        web_shutdown = Some(tx);
+                        tokio::spawn(async move {
+                            if let Err(e) = crate::web_config::serve_axum(
+                                axum_bind_addr,
+                                web_sender,
+                                tls_cert,
+                                rx,
+                            )
+                            .await
+                            {
+                                warn!(error = %e, "axum web server exited with error");
+                            }
+                        });
+                        info!(addr = %axum_bind_addr, "axum web server started over TLS");
+                    } else {
+                        info!("TLS certificate unavailable — axum web server not started");
                     }
-                    Err(e) => {
-                        warn!(error = %e, "failed to start mDNS advertisement");
-                        None
+
+                    // Slice 8: advertise `pialarm.local` over mDNS.
+                    let _mdns =
+                        match crate::web::mdns::advertise_pialarm_local(axum_bind_addr.port()) {
+                            Ok(daemon) => {
+                                info!("mDNS advertisement started for pialarm.local");
+                                Some(daemon)
+                            }
+                            Err(e) => {
+                                warn!(error = %e, "failed to start mDNS advertisement");
+                                None
+                            }
+                        };
+
+                    // Run the command dispatcher with the live MopidyClient handle.
+                    let result = command_dispatcher(cmd_rx, reply_tx, client, weather_cfg).await;
+                    info!(result = ?result, "tokio command dispatcher exited");
+
+                    // Signal the web server to shut down gracefully.
+                    if let Some(tx) = web_shutdown {
+                        let _ = tx.send(());
                     }
-                };
-
-                // Run the command dispatcher with the live MopidyClient handle.
-                let result = command_dispatcher(cmd_rx, reply_tx, client, weather_cfg).await;
-                info!(result = ?result, "tokio command dispatcher exited");
-
-                // Signal the web server to shut down gracefully.
-                if let Some(tx) = web_shutdown {
-                    let _ = tx.send(());
                 }
-            }});
+            });
 
             info!("tokio worker thread shutting down");
         })
@@ -1562,6 +1604,31 @@ fn wire_ui_callbacks(
                     if let Some(w) = weak.upgrade() {
                         ctl.push(&w);
                     }
+                }
+            });
+        });
+    }
+
+    // Settings panel: tap "Sleep (off until touched)" to toggle always-off mode.
+    {
+        let dc = Arc::clone(&display_ctl);
+        let conn_ref = Arc::clone(&conn);
+        let weak = app_window.as_weak();
+        app_window.on_display_toggle_tapped(move || {
+            protected_tick(|| {
+                let enabled = if let Ok(mut dc) = dc.lock() {
+                    let next = !dc.always_off();
+                    dc.set_always_off(next);
+                    next
+                } else {
+                    return;
+                };
+                if let Ok(g) = conn_ref.lock() {
+                    let _ = crate::database::ConfigStore::new(&*g)
+                        .set("display_always_off", &enabled.to_string());
+                }
+                if let Some(w) = weak.upgrade() {
+                    w.global::<ThemeGlobal>().set_display_always_off(enabled);
                 }
             });
         });
@@ -1669,9 +1736,7 @@ fn wire_ui_callbacks(
             protected_tick(|| {
                 let fav = {
                     let ms = media_ref.lock();
-                    ms.ok().and_then(|m| {
-                        m.favorites.get(idx as usize).cloned()
-                    })
+                    ms.ok().and_then(|m| m.favorites.get(idx as usize).cloned())
                 };
                 let Some(fav) = fav else { return };
                 if fav.source.is_feed() {
@@ -1717,7 +1782,9 @@ fn wire_ui_callbacks(
                 // URI; play it via the sequenced PlayUri path (clear → add →
                 // settle → play) to avoid the add/play race.
                 let uri_string = uri.to_string();
-                let _ = cmd_tx.try_send(Cmd::PlayUri { uri: uri_string.clone() });
+                let _ = cmd_tx.try_send(Cmd::PlayUri {
+                    uri: uri_string.clone(),
+                });
                 if let Ok(mut ms) = media_ref.lock() {
                     // Podcast episodes have full transport caps.
                     ms.caps = crate::media::TransportCaps::for_source(
@@ -1742,8 +1809,10 @@ fn wire_ui_callbacks(
                         })
                         .unwrap_or_else(|| "Unknown podcast".to_string());
                     // Format: "Podcast — Episode"
-                    ms.now_playing =
-                        Some((format!("{} — {}", podcast_name, episode_name), String::new()));
+                    ms.now_playing = Some((
+                        format!("{} — {}", podcast_name, episode_name),
+                        String::new(),
+                    ));
                     ms.buffering = true;
                     ms.buffering_deadline =
                         Some(std::time::Instant::now() + std::time::Duration::from_secs(15));
@@ -1755,11 +1824,7 @@ fn wire_ui_callbacks(
         let media_ref = Arc::clone(&media_state);
         app_window.on_transport_tapped(move |cmd| {
             protected_tick(|| {
-                let caps = media_ref
-                    .lock()
-                    .ok()
-                    .map(|m| m.caps)
-                    .unwrap_or_default();
+                let caps = media_ref.lock().ok().map(|m| m.caps).unwrap_or_default();
                 let cmd_enum = match cmd.as_str() {
                     "play" => crate::media::TransportCmd::Play,
                     "pause" => crate::media::TransportCmd::Pause,
@@ -1776,7 +1841,9 @@ fn wire_ui_callbacks(
                 } else {
                     crate::media::AudioSource::Spotify(String::new())
                 };
-                if let Some(call) = crate::media::resolve_transport(cmd_enum, caps, &synthetic_source) {
+                if let Some(call) =
+                    crate::media::resolve_transport(cmd_enum, caps, &synthetic_source)
+                {
                     let _ = cmd_tx.try_send(Cmd::CallMopidy {
                         method: call.method.to_string(),
                         params: call.params,
@@ -1878,8 +1945,7 @@ pub fn bootstrap(conn: SharedConnection) -> (JoinHandle<()>, AppWindow, AppTimer
     // `spawn_tokio_worker`) because `MopidyWsClient::spawn` calls
     // `tokio::spawn`.  These senders are handed to the worker; the receiver
     // ends are retained on main for later slices (slice 0 only logs).
-    let (mopidy_event_tx, _mopidy_event_rx) =
-        tokio_mpsc::channel::<mopidy_client::MopidyEvent>(16);
+    let (mopidy_event_tx, _mopidy_event_rx) = tokio_mpsc::channel::<mopidy_client::MopidyEvent>(16);
     let (mopidy_reply_tx, _mopidy_reply_rx) =
         tokio_mpsc::channel::<mopidy_client::transport::JsonRpcMessage>(16);
 
@@ -1989,6 +2055,8 @@ pub fn bootstrap(conn: SharedConnection) -> (JoinHandle<()>, AppWindow, AppTimer
                 let store = crate::database::ConfigStore::new(&*conn_guard);
                 let bedtime = store.get("bedtime_config").ok().flatten();
                 let floor = store.get("brightness_floor").ok().flatten();
+                let always_off = store.get("display_always_off").ok().flatten();
+                let bedtime_max = store.get("bedtime_max_brightness").ok().flatten();
                 if let Some(json) = bedtime {
                     dc.set_bedtime_config(crate::display::BedtimeConfig::from_json(Some(&json)));
                 }
@@ -1997,9 +2065,22 @@ pub fn bootstrap(conn: SharedConnection) -> (JoinHandle<()>, AppWindow, AppTimer
                         dc.set_brightness_target(pct);
                     }
                 }
+                if let Some(val) = always_off {
+                    dc.set_always_off(val == "true");
+                }
+                if let Some(val) = bedtime_max {
+                    if let Ok(pct) = val.parse::<u8>() {
+                        dc.set_bedtime_max_brightness(pct);
+                    }
+                }
                 // Persist current values (round-trip ensures they are stored).
                 let _ = store.set("bedtime_config", &dc.bedtime_config().to_json());
                 let _ = store.set("brightness_floor", &dc.brightness_floor().to_string());
+                let _ = store.set("display_always_off", &dc.always_off().to_string());
+                let _ = store.set(
+                    "bedtime_max_brightness",
+                    &dc.bedtime_max_brightness().to_string(),
+                );
             }
         }
     }
@@ -2044,12 +2125,10 @@ pub fn bootstrap(conn: SharedConnection) -> (JoinHandle<()>, AppWindow, AppTimer
         }
     }
 
-    let episode_ctl: Arc<Mutex<EpisodeController<ChannelMopidyControl>>> = Arc::new(
-        Mutex::new(EpisodeController::new(ChannelMopidyControl::new_with_display(
-            cmd_sender,
-            Arc::clone(&display_ctl),
-        ))),
-    );
+    let episode_ctl: Arc<Mutex<EpisodeController<ChannelMopidyControl>>> =
+        Arc::new(Mutex::new(EpisodeController::new(
+            ChannelMopidyControl::new_with_display(cmd_sender, Arc::clone(&display_ctl)),
+        )));
 
     // ── Slint AppWindow + episode UI wiring (tasks 7.2 / 7.3) ─────────────
     //
@@ -2064,16 +2143,17 @@ pub fn bootstrap(conn: SharedConnection) -> (JoinHandle<()>, AppWindow, AppTimer
     // `EpisodeController::is_firing()` into the `episode-firing` property so
     // the overlay shows/hides and the nav container / swipe are gated.
     let ui_weak = app_window.as_weak();
-    
+
     // ── Runtime theme controller + live clock timer (slice 3) ────────────────
     //
     // Theme selection and mode are loaded from `kv_config`, pushed into the
     // Slint `ThemeGlobal` singleton, and updated every second so the clock
     // and theme tokens stay in sync.
-    let theme_controller = Arc::new(Mutex::new(
-        ThemeController::new(Arc::clone(&conn), Arc::clone(&display_ctl)),
-    ));
-    
+    let theme_controller = Arc::new(Mutex::new(ThemeController::new(
+        Arc::clone(&conn),
+        Arc::clone(&display_ctl),
+    )));
+
     // Push the initially loaded theme into Slint.
     {
         let ctl = theme_controller.lock().expect("theme mutex poisoned");
@@ -2113,6 +2193,10 @@ pub fn bootstrap(conn: SharedConnection) -> (JoinHandle<()>, AppWindow, AppTimer
         let global = app_window.global::<ThemeGlobal>();
         global.set_calendar_repair_needed(repair);
         global.set_configured_calendars_count(count);
+        if let Ok(dc) = display_ctl.lock() {
+            global.set_display_always_off(dc.always_off());
+            global.set_bedtime_max_brightness(dc.bedtime_max_brightness() as i32);
+        }
     }
 
     // Clock timer: drives the analog hands. Fires at ~30 Hz so the second
@@ -2168,12 +2252,13 @@ pub fn bootstrap(conn: SharedConnection) -> (JoinHandle<()>, AppWindow, AppTimer
                             if let Ok(ctl) = ctl.lock() {
                                 ctl.push(&w);
                                 // Push weather data to the UI
-                                let (weather_available, weather_data) = if let Ok(ws) = weather_store_ref.lock() {
-                                    let snapshot = ws.get_snapshot().cloned();
-                                    (snapshot.is_some(), snapshot)
-                                } else {
-                                    (false, None)
-                                };
+                                let (weather_available, weather_data) =
+                                    if let Ok(ws) = weather_store_ref.lock() {
+                                        let snapshot = ws.get_snapshot().cloned();
+                                        (snapshot.is_some(), snapshot)
+                                    } else {
+                                        (false, None)
+                                    };
                                 ctl.push_weather(&w, weather_available, weather_data);
                             }
 
@@ -2333,74 +2418,80 @@ pub fn bootstrap(conn: SharedConnection) -> (JoinHandle<()>, AppWindow, AppTimer
     let ui_web_sender_for_drain = ui_web_sender.clone();
 
     let timer = slint::Timer::default();
-    timer.start(slint::TimerMode::Repeated, Duration::from_millis(50), move || {
-        // ── Tick-level panic isolation (Design D6) ──────────────────────
-        //
-        // Every periodic tick wraps its body in `catch_unwind`. A panic
-        // is logged at `error!` level and the tick reschedules on the
-        // next interval. Cardinal rule: a bug in one tick must not sink
-        // the alarm guarantee.
-        let result = panic::catch_unwind(AssertUnwindSafe(|| {
-            let fingerprint =
-                tls_cert_for_drain.as_ref().map(|c| c.fingerprint()).unwrap_or_default();
-            let ctx = DomainCtx {
-                episode_ctl: &*episode_ctl,
-                weather_store: &weather_store_for_drain,
-                conn: &conn_for_drain,
-                cmd_tx: &cmd_sender_for_drain,
-                calendar_state: &calendar_state_for_drain,
-                secrets: &secrets_for_drain,
-                secrets_path: &secrets_path_for_drain,
-                calendar_cfg: &calendar_cfg_for_drain,
-                media_state: &media_state_for_drain,
-                display: &display_for_drain,
-                web_sender: &ui_web_sender_for_drain,
-                web_port: web_port_for_drain,
-                fingerprint: &fingerprint,
-                ui_weak: &ui_weak_for_drain,
-            };
+    timer.start(
+        slint::TimerMode::Repeated,
+        Duration::from_millis(50),
+        move || {
+            // ── Tick-level panic isolation (Design D6) ──────────────────────
+            //
+            // Every periodic tick wraps its body in `catch_unwind`. A panic
+            // is logged at `error!` level and the tick reschedules on the
+            // next interval. Cardinal rule: a bug in one tick must not sink
+            // the alarm guarantee.
+            let result = panic::catch_unwind(AssertUnwindSafe(|| {
+                let fingerprint = tls_cert_for_drain
+                    .as_ref()
+                    .map(|c| c.fingerprint())
+                    .unwrap_or_default();
+                let ctx = DomainCtx {
+                    episode_ctl: &*episode_ctl,
+                    weather_store: &weather_store_for_drain,
+                    conn: &conn_for_drain,
+                    cmd_tx: &cmd_sender_for_drain,
+                    calendar_state: &calendar_state_for_drain,
+                    secrets: &secrets_for_drain,
+                    secrets_path: &secrets_path_for_drain,
+                    calendar_cfg: &calendar_cfg_for_drain,
+                    media_state: &media_state_for_drain,
+                    display: &display_for_drain,
+                    web_sender: &ui_web_sender_for_drain,
+                    web_port: web_port_for_drain,
+                    fingerprint: &fingerprint,
+                    ui_weak: &ui_weak_for_drain,
+                };
 
-            // Drain reply channel (non-blocking).
-            while let Ok(reply) = reply_rx.try_recv() {
-                dispatch_reply_to_domain(reply, &ctx);
-            }
-
-            // Drain Mopidy event channel (non-blocking).
-            while let Ok(event) = event_rx.try_recv() {
-                dispatch_event_to_domain(event);
-            }
-
-            // Slice 8: drain web config commands (non-blocking).
-            while let Ok(cmd) = web_cmd_rx.try_recv() {
-                dispatch_web_cmd(cmd, &ctx);
-            }
-
-            // Task 7.2: reflect the episode FSM state into the UI. When the
-            // FSM is `Firing`, the alarm overlay is shown exclusively and the
-            // navigation container is hidden + swipe disabled (bound in
-            // `ui.slint`); on `Idle`/`Dismissed` it is restored.
-            if let Ok(ctl) = episode_ctl.lock() {
-                if let Some(w) = ui_weak.upgrade() {
-                    w.set_episode_firing(ctl.is_firing());
+                // Drain reply channel (non-blocking).
+                while let Ok(reply) = reply_rx.try_recv() {
+                    dispatch_reply_to_domain(reply, &ctx);
                 }
-            }
-        }));
 
-        if let Err(err) = result {
-            // Log the panic payload — `Box<dyn Any + Send>` can be a String,
-            // &str, or opaque data. We log whatever we can recover.
-            let msg = match err.downcast::<String>() {
-                Ok(s) => *s,
-                Err(e) => match e.downcast::<&str>() {
-                    Ok(s) => s.to_string(),
-                    Err(_) => "unknown panic payload".to_string(),
-                },
-            };
-            tracing::error!(panic = %msg, tick_interval_ms = 50,
-                "tick body panicked — caught and rescheduled",
-            );
-        }
-    });
+                // Drain Mopidy event channel (non-blocking).
+                while let Ok(event) = event_rx.try_recv() {
+                    dispatch_event_to_domain(event);
+                }
+
+                // Slice 8: drain web config commands (non-blocking).
+                while let Ok(cmd) = web_cmd_rx.try_recv() {
+                    dispatch_web_cmd(cmd, &ctx);
+                }
+
+                // Task 7.2: reflect the episode FSM state into the UI. When the
+                // FSM is `Firing`, the alarm overlay is shown exclusively and the
+                // navigation container is hidden + swipe disabled (bound in
+                // `ui.slint`); on `Idle`/`Dismissed` it is restored.
+                if let Ok(ctl) = episode_ctl.lock() {
+                    if let Some(w) = ui_weak.upgrade() {
+                        w.set_episode_firing(ctl.is_firing());
+                    }
+                }
+            }));
+
+            if let Err(err) = result {
+                // Log the panic payload — `Box<dyn Any + Send>` can be a String,
+                // &str, or opaque data. We log whatever we can recover.
+                let msg = match err.downcast::<String>() {
+                    Ok(s) => *s,
+                    Err(e) => match e.downcast::<&str>() {
+                        Ok(s) => s.to_string(),
+                        Err(_) => "unknown panic payload".to_string(),
+                    },
+                };
+                tracing::error!(panic = %msg, tick_interval_ms = 50,
+                    "tick body panicked — caught and rescheduled",
+                );
+            }
+        },
+    );
 
     info!("drain timer installed (50 ms repeat interval)");
 
@@ -2469,7 +2560,12 @@ pub fn bootstrap(conn: SharedConnection) -> (JoinHandle<()>, AppWindow, AppTimer
     let scheduler_state = Mutex::new(
         Scheduler::new(
             StoreAlarmSource::new(Arc::clone(&conn)),
-            EpisodeFsmAdapter::new(Arc::clone(&conn), episode_ctl_for_scheduler, Arc::clone(&display_ctl), bundled_beep_path.clone()),
+            EpisodeFsmAdapter::new(
+                Arc::clone(&conn),
+                episode_ctl_for_scheduler,
+                Arc::clone(&display_ctl),
+                bundled_beep_path.clone(),
+            ),
             LocalClock,
         )
         .with_holidays(scheduler_holiday_lookup),
@@ -2654,7 +2750,11 @@ fn dispatch_reply_to_domain(reply: Reply, ctx: &DomainCtx) {
         Reply::WeatherResult(result) => {
             match result {
                 Ok(snapshot) => {
-                    info!(temp = snapshot.current_temp, wmo = snapshot.wmo_code, "weather snapshot received — updating store");
+                    info!(
+                        temp = snapshot.current_temp,
+                        wmo = snapshot.wmo_code,
+                        "weather snapshot received — updating store"
+                    );
                     // Slice 4: feed the fresh shortwave radiation to the idle
                     // dynamic-brightness curve.
                     if let Ok(mut dc) = display.lock() {
@@ -2734,7 +2834,8 @@ fn dispatch_reply_to_domain(reply: Reply, ctx: &DomainCtx) {
                     );
                     if let Ok(mut st) = calendar_state.lock() {
                         st.holidays.replace(fetch.holiday_dates);
-                        st.agenda.replace_from_events(&fetch.agenda_events, Utc::now());
+                        st.agenda
+                            .replace_from_events(&fetch.agenda_events, Utc::now());
                         st.record_success();
                         // Push the agenda to the UI (Daily-data panel card).
                         if let Some(w) = ui_weak.upgrade() {
@@ -2749,9 +2850,9 @@ fn dispatch_reply_to_domain(reply: Reply, ctx: &DomainCtx) {
                         // re-prompt device flow on the Pi.
                         warn!(error = %msg, "calendar refresh token unauthorized — re-pair needed");
                         if let Ok(mut s) = secrets.lock() {
-                            let _ = s.clear_google_refresh_token(
-                                std::path::Path::new(&calendar_cfg.secrets_path),
-                            );
+                            let _ = s.clear_google_refresh_token(std::path::Path::new(
+                                &calendar_cfg.secrets_path,
+                            ));
                         }
                         if let Ok(mut st) = calendar_state.lock() {
                             st.re_pair_needed = true;
@@ -2774,7 +2875,11 @@ fn dispatch_reply_to_domain(reply: Reply, ctx: &DomainCtx) {
         // (the web UI shows the verification URL + user code for the user to
         // consent on another device).
         Reply::DeviceCode(code) => {
-            if let Some(tx) = PENDING_CALENDAR_PAIR.lock().expect("pair slot poisoned").take() {
+            if let Some(tx) = PENDING_CALENDAR_PAIR
+                .lock()
+                .expect("pair slot poisoned")
+                .take()
+            {
                 let _ = tx.send(crate::web_config::WebReply::CalendarPairingCode {
                     verification_url: code.verification_url.clone(),
                     user_code: code.user_code.clone(),
@@ -2821,7 +2926,8 @@ fn dispatch_reply_to_domain(reply: Reply, ctx: &DomainCtx) {
                             st.clear_fetch_in_flight();
                         }
                         {
-                            let mut status = CALENDAR_PAIR_STATUS.lock().expect("pair status poisoned");
+                            let mut status =
+                                CALENDAR_PAIR_STATUS.lock().expect("pair status poisoned");
                             *status = ("paired", None);
                         }
                         if let Some(w) = ui_weak.upgrade() {
@@ -2858,8 +2964,14 @@ fn dispatch_reply_to_domain(reply: Reply, ctx: &DomainCtx) {
                     if let Ok(mut st) = calendar_state.lock() {
                         st.clear_pairing_in_flight();
                     }
-                    if let Some(tx) = PENDING_CALENDAR_PAIR.lock().expect("pair slot poisoned").take() {
-                        let _ = tx.send(crate::web_config::WebReply::Error { message: msg.clone() });
+                    if let Some(tx) = PENDING_CALENDAR_PAIR
+                        .lock()
+                        .expect("pair slot poisoned")
+                        .take()
+                    {
+                        let _ = tx.send(crate::web_config::WebReply::Error {
+                            message: msg.clone(),
+                        });
                     }
                     {
                         let mut status = CALENDAR_PAIR_STATUS.lock().expect("pair status poisoned");
@@ -2878,7 +2990,11 @@ fn dispatch_reply_to_domain(reply: Reply, ctx: &DomainCtx) {
         Reply::CalendarList(result) => {
             // Web-initiated discovery: if a discover request is pending, ship
             // the read-only list back to it instead of auto-seeding.
-            if let Some(tx) = PENDING_DISCOVERY.lock().expect("discovery slot poisoned").take() {
+            if let Some(tx) = PENDING_DISCOVERY
+                .lock()
+                .expect("discovery slot poisoned")
+                .take()
+            {
                 match result {
                     Ok(list) => {
                         let _ = tx.send(crate::web_config::WebReply::DiscoveredCalendars {
@@ -2985,6 +3101,7 @@ fn dispatch_web_cmd(cmd: crate::web_config::WebCmd, ctx: &DomainCtx) {
         cmd_tx,
         calendar_cfg,
         calendar_state,
+        display,
         ..
     } = *ctx;
     let fingerprint = fingerprint.to_string();
@@ -3005,7 +3122,8 @@ fn dispatch_web_cmd(cmd: crate::web_config::WebCmd, ctx: &DomainCtx) {
                 // token from the URL and goes straight to protected endpoints.)
                 let _ = web_sender.set_bearer_token_blocking(token.clone());
                 info!(token = %token, "web bearer token activated");
-                let url = crate::web_config::pairing_url("pialarm.local", web_port, &token, &fingerprint);
+                let url =
+                    crate::web_config::pairing_url("pialarm.local", web_port, &token, &fingerprint);
                 let ip_url = crate::web_config::ip_pairing_url(web_port, &token, &fingerprint);
                 // Encode the IP URL in the QR: mDNS `.local` resolution is
                 // unreliable on phones (no built-in resolver on Android, blocked
@@ -3025,7 +3143,10 @@ fn dispatch_web_cmd(cmd: crate::web_config::WebCmd, ctx: &DomainCtx) {
                         global.set_web_pairing_in_progress(true);
                     }
                 }
-                let _ = reply.send(WebReply::PairSuccess { bearer_token: token, fingerprint });
+                let _ = reply.send(WebReply::PairSuccess {
+                    bearer_token: token,
+                    fingerprint,
+                });
             } else {
                 let _ = reply.send(WebReply::Error {
                     message: "failed to save bearer token".to_string(),
@@ -3052,67 +3173,130 @@ fn dispatch_web_cmd(cmd: crate::web_config::WebCmd, ctx: &DomainCtx) {
             }
         }
         WebCmd::ListAlarms { reply } => {
-            let alarms = conn.lock().ok().and_then(|g| {
-                crate::alarm_store::AlarmStore::new(&*g).list().ok()
-            }).unwrap_or_default();
+            let alarms = conn
+                .lock()
+                .ok()
+                .and_then(|g| crate::alarm_store::AlarmStore::new(&*g).list().ok())
+                .unwrap_or_default();
             let _ = reply.send(WebReply::Alarms { alarms });
         }
         WebCmd::UpsertAlarm { alarm, reply } => {
-            let ok = conn.lock().ok().and_then(|g| {
-                crate::alarm_store::AlarmStore::new(&*g).upsert(&alarm).ok()
-            }).is_some();
-            let _ = reply.send(if ok { WebReply::Success } else { WebReply::Error { message: "upsert alarm failed".into() } });
+            let ok = conn
+                .lock()
+                .ok()
+                .and_then(|g| crate::alarm_store::AlarmStore::new(&*g).upsert(&alarm).ok())
+                .is_some();
+            let _ = reply.send(if ok {
+                WebReply::Success
+            } else {
+                WebReply::Error {
+                    message: "upsert alarm failed".into(),
+                }
+            });
         }
         WebCmd::DeleteAlarm { alarm_id, reply } => {
-            let ok = conn.lock().ok().and_then(|g| {
-                crate::alarm_store::AlarmStore::new(&*g).delete(&alarm_id).ok()
-            }).unwrap_or(false);
-            let _ = reply.send(if ok { WebReply::Success } else { WebReply::Error { message: "delete alarm failed".into() } });
+            let ok = conn
+                .lock()
+                .ok()
+                .and_then(|g| {
+                    crate::alarm_store::AlarmStore::new(&*g)
+                        .delete(&alarm_id)
+                        .ok()
+                })
+                .unwrap_or(false);
+            let _ = reply.send(if ok {
+                WebReply::Success
+            } else {
+                WebReply::Error {
+                    message: "delete alarm failed".into(),
+                }
+            });
         }
         WebCmd::ListFavorites { reply } => {
-            let favorites = conn.lock().ok().and_then(|g| {
-                crate::media::FavoriteStore::new(&*g).list().ok()
-            }).unwrap_or_default();
+            let favorites = conn
+                .lock()
+                .ok()
+                .and_then(|g| crate::media::FavoriteStore::new(&*g).list().ok())
+                .unwrap_or_default();
             let _ = reply.send(WebReply::Favorites { favorites });
         }
         WebCmd::UpsertFavorite { favorite, reply } => {
-            let ok = conn.lock().ok().and_then(|g| {
-                crate::media::FavoriteStore::new(&*g).upsert(&favorite).ok()
-            }).is_some();
-            let _ = reply.send(if ok { WebReply::Success } else { WebReply::Error { message: "upsert favorite failed".into() } });
+            let ok = conn
+                .lock()
+                .ok()
+                .and_then(|g| crate::media::FavoriteStore::new(&*g).upsert(&favorite).ok())
+                .is_some();
+            let _ = reply.send(if ok {
+                WebReply::Success
+            } else {
+                WebReply::Error {
+                    message: "upsert favorite failed".into(),
+                }
+            });
         }
         WebCmd::DeleteFavorite { favorite_id, reply } => {
-            let ok = conn.lock().ok().and_then(|g| {
-                crate::media::FavoriteStore::new(&*g).delete(&favorite_id).ok()
-            }).is_some();
-            let _ = reply.send(if ok { WebReply::Success } else { WebReply::Error { message: "delete favorite failed".into() } });
+            let ok = conn
+                .lock()
+                .ok()
+                .and_then(|g| {
+                    crate::media::FavoriteStore::new(&*g)
+                        .delete(&favorite_id)
+                        .ok()
+                })
+                .is_some();
+            let _ = reply.send(if ok {
+                WebReply::Success
+            } else {
+                WebReply::Error {
+                    message: "delete favorite failed".into(),
+                }
+            });
         }
         WebCmd::ListCalendars { reply } => {
-            let calendars = conn.lock().ok().and_then(|g| {
-                crate::alarm_store::CalendarStore::new(&*g).list().ok()
-            }).unwrap_or_default();
+            let calendars = conn
+                .lock()
+                .ok()
+                .and_then(|g| crate::alarm_store::CalendarStore::new(&*g).list().ok())
+                .unwrap_or_default();
             let _ = reply.send(WebReply::Calendars { calendars });
         }
         WebCmd::UpsertCalendar { calendar, reply } => {
-            let ok = conn.lock().ok().and_then(|g| {
-                crate::alarm_store::CalendarStore::new(&*g).upsert(&calendar).ok()
-            }).is_some();
+            let ok = conn
+                .lock()
+                .ok()
+                .and_then(|g| {
+                    crate::alarm_store::CalendarStore::new(&*g)
+                        .upsert(&calendar)
+                        .ok()
+                })
+                .is_some();
             let _ = reply.send(if ok {
                 WebReply::Success
             } else {
-                WebReply::Error { message: "upsert calendar failed".into() }
+                WebReply::Error {
+                    message: "upsert calendar failed".into(),
+                }
             });
         }
-        WebCmd::DeleteCalendar { google_calendar_id, reply } => {
-            let ok = conn.lock().ok().and_then(|g| {
-                crate::alarm_store::CalendarStore::new(&*g)
-                    .delete(&google_calendar_id)
-                    .ok()
-            }).unwrap_or(false);
+        WebCmd::DeleteCalendar {
+            google_calendar_id,
+            reply,
+        } => {
+            let ok = conn
+                .lock()
+                .ok()
+                .and_then(|g| {
+                    crate::alarm_store::CalendarStore::new(&*g)
+                        .delete(&google_calendar_id)
+                        .ok()
+                })
+                .unwrap_or(false);
             let _ = reply.send(if ok {
                 WebReply::Success
             } else {
-                WebReply::Error { message: "delete calendar failed (not found?)".into() }
+                WebReply::Error {
+                    message: "delete calendar failed (not found?)".into(),
+                }
             });
         }
         WebCmd::DiscoverCalendars { reply } => {
@@ -3121,21 +3305,26 @@ fn dispatch_web_cmd(cmd: crate::web_config::WebCmd, ctx: &DomainCtx) {
             // worker; the reply is routed back to this web reply via the shared
             // `PENDING_DISCOVERY` slot in the `Reply::CalendarList` drain arm
             // (read-only — no auto-seeding of calendars).
-            let refresh_token = secrets.lock().ok().and_then(|s| s.google_refresh_token.clone());
-            let (client_id, client_secret) = match (&calendar_cfg.client_id, &calendar_cfg.client_secret) {
-                (Some(id), Some(sec)) => (id.clone(), sec.clone()),
-                _ => {
-                    let _ = reply.send(WebReply::Error {
-                        message: "Google calendar pairing not configured".into(),
-                    });
-                    return;
-                }
-            };
+            let refresh_token = secrets
+                .lock()
+                .ok()
+                .and_then(|s| s.google_refresh_token.clone());
+            let (client_id, client_secret) =
+                match (&calendar_cfg.client_id, &calendar_cfg.client_secret) {
+                    (Some(id), Some(sec)) => (id.clone(), sec.clone()),
+                    _ => {
+                        let _ = reply.send(WebReply::Error {
+                            message: "Google calendar pairing not configured".into(),
+                        });
+                        return;
+                    }
+                };
             let refresh_token = match refresh_token {
                 Some(t) => t,
                 None => {
                     let _ = reply.send(WebReply::Error {
-                        message: "Google account not paired — pair on the Pi touchscreen first".into(),
+                        message: "Google account not paired — pair on the Pi touchscreen first"
+                            .into(),
                     });
                     return;
                 }
@@ -3171,21 +3360,26 @@ fn dispatch_web_cmd(cmd: crate::web_config::WebCmd, ctx: &DomainCtx) {
             // web reply, which the drain arm turns into `CalendarPairingCode`)
             // and later `Reply::DeviceFlowResult` (which persists the token and
             // updates `CALENDAR_PAIR_STATUS` for the status poll).
-            if calendar_state.lock().map(|s| s.pairing_in_flight() || s.fetch_in_flight()).unwrap_or(false) {
+            if calendar_state
+                .lock()
+                .map(|s| s.pairing_in_flight() || s.fetch_in_flight())
+                .unwrap_or(false)
+            {
                 let _ = reply.send(WebReply::Error {
                     message: "A calendar pairing or fetch is already in progress".into(),
                 });
                 return;
             }
-            let (client_id, client_secret) = match (&calendar_cfg.client_id, &calendar_cfg.client_secret) {
-                (Some(id), Some(sec)) => (id.clone(), sec.clone()),
-                _ => {
-                    let _ = reply.send(WebReply::Error {
-                        message: "Google calendar pairing not configured on this device".into(),
-                    });
-                    return;
-                }
-            };
+            let (client_id, client_secret) =
+                match (&calendar_cfg.client_id, &calendar_cfg.client_secret) {
+                    (Some(id), Some(sec)) => (id.clone(), sec.clone()),
+                    _ => {
+                        let _ = reply.send(WebReply::Error {
+                            message: "Google calendar pairing not configured on this device".into(),
+                        });
+                        return;
+                    }
+                };
             {
                 let mut status = CALENDAR_PAIR_STATUS.lock().expect("pair status poisoned");
                 *status = ("pending", None);
@@ -3222,39 +3416,135 @@ fn dispatch_web_cmd(cmd: crate::web_config::WebCmd, ctx: &DomainCtx) {
             }
         }
         WebCmd::CalendarPairStatus { reply } => {
-            let status = CALENDAR_PAIR_STATUS.lock().expect("pair status poisoned").clone();
+            let status = CALENDAR_PAIR_STATUS
+                .lock()
+                .expect("pair status poisoned")
+                .clone();
             let _ = reply.send(WebReply::CalendarPairStatus {
                 pair_status: status.0.to_string(),
                 message: status.1,
             });
         }
         WebCmd::SetWeatherCity { city, reply } => {
-            let ok = conn.lock().ok().and_then(|g| {
-                crate::database::ConfigStore::new(&*g).set("weather_city", &city).ok()
-            }).is_some();
-            let _ = reply.send(if ok { WebReply::Success } else { WebReply::Error { message: "set weather city failed".into() } });
+            let ok = conn
+                .lock()
+                .ok()
+                .and_then(|g| {
+                    crate::database::ConfigStore::new(&*g)
+                        .set("weather_city", &city)
+                        .ok()
+                })
+                .is_some();
+            let _ = reply.send(if ok {
+                WebReply::Success
+            } else {
+                WebReply::Error {
+                    message: "set weather city failed".into(),
+                }
+            });
         }
         WebCmd::SetBedtime { config, reply } => {
-            let ok = conn.lock().ok().and_then(|g| {
-                crate::database::ConfigStore::new(&*g).set("bedtime_config", &config.to_json()).ok()
-            }).is_some();
-            let _ = reply.send(if ok { WebReply::Success } else { WebReply::Error { message: "set bedtime failed".into() } });
+            let ok = conn
+                .lock()
+                .ok()
+                .and_then(|g| {
+                    crate::database::ConfigStore::new(&*g)
+                        .set("bedtime_config", &config.to_json())
+                        .ok()
+                })
+                .is_some();
+            let _ = reply.send(if ok {
+                WebReply::Success
+            } else {
+                WebReply::Error {
+                    message: "set bedtime failed".into(),
+                }
+            });
         }
         WebCmd::SetTheme { theme, reply } => {
-            let ok = conn.lock().ok().and_then(|g| {
-                crate::database::ConfigStore::new(&*g).set("theme_name", &theme).ok()
-            }).is_some();
-            let _ = reply.send(if ok { WebReply::Success } else { WebReply::Error { message: "set theme failed".into() } });
+            let ok = conn
+                .lock()
+                .ok()
+                .and_then(|g| {
+                    crate::database::ConfigStore::new(&*g)
+                        .set("theme_name", &theme)
+                        .ok()
+                })
+                .is_some();
+            let _ = reply.send(if ok {
+                WebReply::Success
+            } else {
+                WebReply::Error {
+                    message: "set theme failed".into(),
+                }
+            });
         }
-        WebCmd::SetDisplay { brightness_floor, reply } => {
-            let ok = conn.lock().ok().and_then(|g| {
-                crate::database::ConfigStore::new(&*g).set("brightness_floor", &brightness_floor.to_string()).ok()
-            }).is_some();
-            let _ = reply.send(if ok { WebReply::Success } else { WebReply::Error { message: "set display failed".into() } });
+        WebCmd::SetDisplay {
+            brightness_floor,
+            always_off,
+            bedtime_max_brightness,
+            reply,
+        } => {
+            let ok = conn
+                .lock()
+                .ok()
+                .map(|g| {
+                    let store = crate::database::ConfigStore::new(&*g);
+                    let mut ok = true;
+                    if let Some(v) = brightness_floor {
+                        ok &= store.set("brightness_floor", &v.to_string()).is_ok();
+                    }
+                    if let Some(v) = always_off {
+                        ok &= store.set("display_always_off", &v.to_string()).is_ok();
+                    }
+                    if let Some(v) = bedtime_max_brightness {
+                        ok &= store.set("bedtime_max_brightness", &v.to_string()).is_ok();
+                    }
+                    ok
+                })
+                .unwrap_or(false);
+            // Apply the new values live to the controller.
+            if let Ok(mut dc) = display.lock() {
+                if let Some(v) = brightness_floor {
+                    dc.set_brightness_target(v);
+                }
+                if let Some(v) = always_off {
+                    dc.set_always_off(v);
+                }
+                if let Some(v) = bedtime_max_brightness {
+                    dc.set_bedtime_max_brightness(v);
+                }
+            }
+            let _ = reply.send(if ok {
+                WebReply::Success
+            } else {
+                WebReply::Error {
+                    message: "set display failed".into(),
+                }
+            });
         }
         WebCmd::GetToken { reply } => {
             let token = secrets.lock().ok().and_then(|s| s.web_bearer_token.clone());
-            let _ = reply.send(WebReply::Token { bearer_token: token });
+            let _ = reply.send(WebReply::Token {
+                bearer_token: token,
+            });
+        }
+        WebCmd::GetDisplay { reply } => {
+            let (brightness_floor, always_off, bedtime_max_brightness) = display
+                .lock()
+                .map(|dc| {
+                    (
+                        dc.brightness_floor(),
+                        dc.always_off(),
+                        dc.bedtime_max_brightness(),
+                    )
+                })
+                .unwrap_or((0, false, 0));
+            let _ = reply.send(WebReply::Display {
+                brightness_floor,
+                always_off,
+                bedtime_max_brightness,
+            });
         }
     }
 }
@@ -3276,7 +3566,11 @@ fn seed_calendars(
         }
         store.list().map(|l| l.len()).unwrap_or(0)
     }).unwrap_or(0);
-    info!(seeded = to_seed.len(), total = count, "auto-seeded calendars");
+    info!(
+        seeded = to_seed.len(),
+        total = count,
+        "auto-seeded calendars"
+    );
     let _ = calendar_state; // (state already reflects via the upcoming fetch)
     if let Some(w) = ui_weak.upgrade() {
         let global = w.global::<ThemeGlobal>();
@@ -3360,10 +3654,16 @@ fn push_agenda_to_ui(w: &AppWindow, agenda: &crate::calendar::AgendaStore) {
 fn dispatch_event_to_domain(event: MopidyEvent) {
     match &event {
         MopidyEvent::PlaybackStateChanged => {
-            info!(event = "PlaybackStateChanged", "dispatched Mopidy event to domain");
+            info!(
+                event = "PlaybackStateChanged",
+                "dispatched Mopidy event to domain"
+            );
         }
         MopidyEvent::TracklistChanged => {
-            info!(event = "TracklistChanged", "dispatched Mopidy event to domain");
+            info!(
+                event = "TracklistChanged",
+                "dispatched Mopidy event to domain"
+            );
         }
         MopidyEvent::Other { method } => {
             warn!(event = "Other", method = %method, "dispatched unmodelled Mopidy event to domain");
@@ -3478,9 +3778,7 @@ fn rotate_display_to_portrait() {
 /// 3. Stop Mopidy client and axum — no-op in slice 0 (no live resources).
 /// 4. Commit any pending DB transaction — no-op in slice 0 (DB not yet wired).
 /// 5. Exit with status 0.
-fn execute_shutdown(
-    episode_ctl: &std::sync::Mutex<EpisodeController<ChannelMopidyControl>>,
-) {
+fn execute_shutdown(episode_ctl: &std::sync::Mutex<EpisodeController<ChannelMopidyControl>>) {
     info!("shutdown sequence starting");
 
     // Step 1 (task 6.5): restore snapshot if an episode is firing, before
@@ -3524,13 +3822,11 @@ fn main() -> anyhow::Result<()> {
     info!(db_path = %cfg.db_path, "opening SQLite database");
 
     let db_path = cfg.db_path.clone();
-    let conn = database::open_connection(&db_path)
-        .expect("failed to open database connection");
+    let conn = database::open_connection(&db_path).expect("failed to open database connection");
 
     info!("SQLite connection opened, running migrations");
 
-    database::run_migrations(&conn)
-        .expect("migration runner failed");
+    database::run_migrations(&conn).expect("migration runner failed");
 
     info!("database: migrations complete");
 
@@ -3608,7 +3904,8 @@ mod tests {
         let client: MopidyClient = Arc::new(mopidy_client::transport::MopidyWsClient::spawn(
             "ws://192.168.255.255/mopidy".to_string(),
             None,
-            _dummy_ev.0, _dummy_rep.0, 
+            _dummy_ev.0,
+            _dummy_rep.0,
             tokio_mpsc::channel::<MopidyConnectionState>(4).0,
         ));
 
@@ -3654,7 +3951,8 @@ mod tests {
         let client: MopidyClient = Arc::new(mopidy_client::transport::MopidyWsClient::spawn(
             "ws://192.168.255.255/mopidy".to_string(),
             None,
-            _dummy_ev.0, _dummy_rep.0, 
+            _dummy_ev.0,
+            _dummy_rep.0,
             tokio_mpsc::channel::<MopidyConnectionState>(4).0,
         ));
 
@@ -3666,12 +3964,13 @@ mod tests {
         );
         tokio::pin!(dispatcher_fut);
 
-        cmd_tx.send(Cmd::CallMopidy {
-            method: "core.get_version".into(),
-            params: serde_json::json!({}),
-        })
-        .await
-        .unwrap();
+        cmd_tx
+            .send(Cmd::CallMopidy {
+                method: "core.get_version".into(),
+                params: serde_json::json!({}),
+            })
+            .await
+            .unwrap();
 
         // Use select to ensure both sides are polled on current_thread runtime.
         tokio::select! {
@@ -3707,8 +4006,7 @@ mod tests {
                 .as_nanos(),
         ));
         let _ = std::fs::remove_file(&path);
-        let conn = crate::database::open_connection(path.to_str().unwrap())
-            .expect("open db");
+        let conn = crate::database::open_connection(path.to_str().unwrap()).expect("open db");
         crate::database::run_migrations(&conn).expect("migrations");
 
         let _result = bootstrap(Arc::new(Mutex::new(conn)));
@@ -3729,8 +4027,7 @@ mod tests {
         // Spawn tokio worker (same as bootstrap does). The Mopidy WS client is
         // spawned inside the worker runtime; provide dummy Mopidy event/reply
         // channels (unused in this test) and a placeholder WS URL.
-        let (test_event_tx, _test_event_rx) =
-            tokio_mpsc::channel::<mopidy_client::MopidyEvent>(16);
+        let (test_event_tx, _test_event_rx) = tokio_mpsc::channel::<mopidy_client::MopidyEvent>(16);
         let (test_reply_tx, _test_reply_rx) =
             tokio_mpsc::channel::<mopidy_client::transport::JsonRpcMessage>(16);
         let (web_sender, _web_cmd_rx) = crate::web_config::create_web_channels();
@@ -3792,16 +4089,22 @@ mod tests {
         protected_tick(|| {
             counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         });
-        assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 1,
-            "first tick should execute");
+        assert_eq!(
+            counter.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "first tick should execute"
+        );
 
         // Tick 2: panicked body — must be caught, not abort the process.
         protected_tick(|| {
             panic!("simulated bug in dispatch logic");
         });
         // We are still alive after the caught panic.
-        assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 1,
-            "panic should not mutate state past the unwind point");
+        assert_eq!(
+            counter.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "panic should not mutate state past the unwind point"
+        );
 
         // Tick 3: normal execution again — proves rescheduling works.
         protected_tick(|| {
@@ -3828,7 +4131,9 @@ mod tests {
     /// Scenario: `protected_tick` handles a bare &str panic message.
     #[test]
     fn protected_tick_catches_str_panic_message() {
-        protected_tick(|| { panic!("&str panic"); });
+        protected_tick(|| {
+            panic!("&str panic");
+        });
         // Alive = caught.
     }
 
@@ -3841,15 +4146,19 @@ mod tests {
         use crate::error::{ConfigError, Result as DomainResult};
 
         // thiserror domain errors convert into anyhow at the boundary.
-        let domain_err: DomainResult<()> = Err(ConfigError::WriteFailed(
-            std::io::Error::new(std::io::ErrorKind::Other, "disk full"),
-        ));
+        let domain_err: DomainResult<()> = Err(ConfigError::WriteFailed(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            "disk full",
+        )));
 
         // Conversion to anyhow::Error preserves the chain.
         let boundary_err: Result<(), anyhow::Error> = domain_err.map_err(Into::into);
         assert!(boundary_err.is_err());
         let msg = format!("{}", boundary_err.unwrap_err());
-        assert!(msg.contains("config write failed"), "anyhow wraps ConfigError chain: {msg}");
+        assert!(
+            msg.contains("config write failed"),
+            "anyhow wraps ConfigError chain: {msg}"
+        );
     }
 
     /// Scenario: failed config write degrades — in-memory state remains
@@ -3866,9 +4175,10 @@ mod tests {
         // Simulate a write failure: construct the error and verify it converts
         // to anyhow at the boundary without aborting.
         use crate::error::{ConfigError, Result as DomainResult};
-        let write_result: DomainResult<()> = Err(ConfigError::WriteFailed(
-            std::io::Error::new(std::io::ErrorKind::Other, "disk full"),
-        ));
+        let write_result: DomainResult<()> = Err(ConfigError::WriteFailed(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            "disk full",
+        )));
 
         // The error is propagated to the app boundary as anyhow (never panic).
         let _boundary: Result<(), anyhow::Error> = write_result.map_err(Into::into);
@@ -3894,7 +4204,8 @@ mod tests {
         let client: MopidyClient = Arc::new(mopidy_client::transport::MopidyWsClient::spawn(
             "ws://192.168.255.255/mopidy".to_string(),
             None,
-            _dummy_ev.0, _dummy_rep.0, 
+            _dummy_ev.0,
+            _dummy_rep.0,
             tokio_mpsc::channel::<MopidyConnectionState>(4).0,
         ));
 
