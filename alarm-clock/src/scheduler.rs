@@ -31,7 +31,7 @@
 //! placeholders are wired into the live `slint::Timer` on main until the real
 //! types arrive.
 
-use chrono::{DateTime, Local, NaiveDate, TimeZone, Utc};
+use chrono::{DateTime, Local, NaiveDate, TimeZone};
 use chrono_tz::Tz;
 use tracing::{info, info_span};
 
@@ -227,7 +227,7 @@ where
     /// Attach a holiday lookup to this scheduler (slice 6), replacing any
     /// previous lookup. Consumes the scheduler and returns one parameterised
     /// over the new holiday type.
-    pub fn with_holidays<H2: HolidayLookup>(mut self, holidays: H2) -> Scheduler<S, F, C, H2> {
+    pub fn with_holidays<H2: HolidayLookup>(self, holidays: H2) -> Scheduler<S, F, C, H2> {
         // We re-construct rather than mutate so the type parameter changes
         // from `H` to `H2`.
         Scheduler {

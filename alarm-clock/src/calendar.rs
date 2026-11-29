@@ -28,7 +28,7 @@ use std::collections::HashSet;
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
-use tracing::{info, warn};
+use tracing::info;
 
 use crate::alarm_store::{CalendarRole, CalendarSource};
 
@@ -764,10 +764,6 @@ impl AgendaStore {
         self.items.is_empty()
     }
 }
-
-// Re-export `CalendarSource` / `CalendarRole` for ergonomic access from
-// `calendar::*` call sites (they live in `alarm_store` for persistence).
-pub use crate::alarm_store::{CalendarRole as Role, CalendarSource as Source};
 
 /// The result of a calendar fetch, already split by role so main can drop it
 /// straight into the `HolidayStore` and `AgendaStore`.

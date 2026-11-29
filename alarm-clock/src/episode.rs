@@ -805,24 +805,6 @@ impl<C: MopidyControl> EpisodeController<C> {
     }
 }
 
-// ── No-op seam (bootstrap placeholder) ────────────────────────────────────────
-
-/// No-op [`MopidyControl`] used by bootstrap until the channel-backed
-/// implementation is wired.
-#[derive(Default, Debug, Clone, Copy)]
-pub struct NoopMopidyControl;
-
-impl MopidyControl for NoopMopidyControl {
-    fn capture_snapshot(&self) -> MopidySnapshot { MopidySnapshot::default() }
-    fn tracklist_add(&self, _uri: &str) {}
-    fn playback_play(&self) {}
-    fn playback_stop(&self) {}
-    fn playback_seek(&self, _position_ms: u32) {}
-    fn tracklist_set_repeat(&self, _on: bool) {}
-    fn tracklist_set_shuffle(&self, _on: bool) {}
-    fn playback_set_volume(&self, _volume: u8) {}
-}
-
 // ── Tests ───────────────────────────────────────────────────────────────────
 
 #[cfg(test)]

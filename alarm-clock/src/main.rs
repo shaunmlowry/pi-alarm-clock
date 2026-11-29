@@ -23,6 +23,7 @@ mod scheduler;
 mod secrets;
 mod seed;
 mod theme;
+mod weather;
 mod weather_icons;
 mod web;
 mod web_config;
@@ -45,6 +46,12 @@ use crate::episode::{EpisodeController, MopidyControl, MopidySnapshot};
 use crate::scheduler::{
     AlarmSource, DueAlarm, EpisodeFsm, LocalClock, Scheduler, DEFAULT_TICK_INTERVAL,
 };
+// Weather domain lives in `weather.rs`; re-export its public types at the crate
+// root so `channel.rs` / `theme.rs` keep importing `crate::WeatherSnapshot`.
+pub use crate::weather::{WeatherRetryState, WeatherSnapshot, WeatherStore};
+use crate::weather::{
+    fetch_geocoding_data, fetch_weather_with_fallback, maybe_dispatch_weather, WEATHER_STEADY_INTERVAL,
+};
 use chrono::{DateTime, Local, Timelike, Utc};
 use mopidy_client::state::MopidyConnectionState;
 use rusqlite::Connection;
@@ -53,7 +60,6 @@ use crate::config::Config;
 use crate::display::DisplayController;
 use crate::theme::ThemeController;
 use slint::ComponentHandle;
-use std::time::SystemTime;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -64,8 +70,6 @@ use tracing::{error, info, info_span, warn};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use reqwest;
-use serde_json::Value as JsonValue;
-use serde::{Deserialize, Serialize};
 
 /// Shared slot holding the web reply sender for an in-flight calendar
 /// discovery (web `POST /api/calendars/discover`). Set by `dispatch_web_cmd`
@@ -93,192 +97,6 @@ static CALENDAR_PAIR_STATUS: std::sync::Mutex<(&'static str, Option<String>)> =
 // with the `episode-firing` property and `dismiss-requested` callback
 // (tasks 7.1–7.3).
 slint::include_modules!();
-
-// ── Weather Store (slice 5) ────────────────────────────────────────────────
-
-/// Weather data store holding the last successful snapshot
-#[derive(Debug, Clone)]
-pub struct WeatherStore {
-    /// Last successful weather snapshot
-    last_snapshot: Option<WeatherSnapshot>,
-    /// Backoff retry state
-    retry_state: WeatherRetryState,
-    /// True while a `Cmd::FetchWeather` has been dispatched and its
-    /// `Reply::WeatherResult` has not yet been processed by the drain timer.
-    /// Prevents the scheduler from stacking redundant fetches while one is
-    /// already pending (especially important now that a wedged endpoint can
-    /// hold a fetch open for up to the 10 s request timeout).
-    fetch_in_flight: bool,
-    /// True while a `Cmd::GeocodeCity` has been dispatched and its
-    /// `Reply::GeocodeResult` has not yet been processed by the drain timer.
-    /// Used when the configured location is city-only (no lat/lon) and the
-    /// coordinates must be resolved before weather can be fetched.
-    geocode_in_flight: bool,
-}
-
-/// Weather retry state for backoff
-#[derive(Debug, Clone)]
-pub struct WeatherRetryState {
-    /// Number of consecutive failures
-    failure_count: u32,
-    /// Next retry time
-    next_retry: Option<std::time::Instant>,
-}
-
-/// A complete weather data snapshot from Open-Meteo.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct WeatherSnapshot {
-    /// Current temperature in °C
-    pub current_temp: f64,
-    /// Today's high temperature in °C
-    pub today_high: f64,
-    /// Today's low temperature in °C
-    pub today_low: f64,
-    /// Tomorrow's high temperature in °C
-    pub tomorrow_high: f64,
-    /// Tomorrow's low temperature in °C
-    pub tomorrow_low: f64,
-    /// Wind speed in km/h
-    pub wind_speed: f64,
-    /// Wind direction in degrees
-    pub wind_direction: i32,
-    /// Humidity percentage
-    pub humidity: f64,
-    /// Shortwave radiation in W/m²
-    pub shortwave_radiation: f64,
-    /// WMO weather code
-    pub wmo_code: i32,
-    /// When this snapshot was fetched
-    pub fetched_at: SystemTime,
-}
-
-impl WeatherStore {
-    /// Create a new WeatherStore
-    pub fn new() -> Self {
-        Self {
-            last_snapshot: None,
-            retry_state: WeatherRetryState {
-                failure_count: 0,
-                next_retry: None,
-            },
-            fetch_in_flight: false,
-            geocode_in_flight: false,
-        }
-    }
-
-    /// Get the current weather snapshot
-    pub fn get_snapshot(&self) -> Option<&WeatherSnapshot> {
-        self.last_snapshot.as_ref()
-    }
-
-    /// Update with a new successful snapshot and clear the fetch-in-flight
-    /// flag. Resets the backoff state (a fetch succeeded).
-    pub fn update_snapshot(&mut self, snapshot: WeatherSnapshot) {
-        self.last_snapshot = Some(snapshot);
-        self.record_success();
-        self.fetch_in_flight = false;
-    }
-
-    /// Record a successful round-trip (geocode or fetch): reset the backoff
-    /// state. Does not touch the snapshot or in-flight flags.
-    pub fn record_success(&mut self) {
-        self.retry_state.failure_count = 0;
-        self.retry_state.next_retry = None;
-    }
-
-    /// Handle a failure (geocode or fetch): apply exponential backoff and
-    /// clear whichever in-flight flag is set. Because geocode and fetch are
-    /// mutually exclusive in time (geocode only runs while coordinates are
-    /// unknown; fetch only runs once they're known), at most one in-flight
-    /// flag is ever set, so clearing both is safe.
-    pub fn handle_failure(&mut self) {
-        self.retry_state.failure_count += 1;
-        // Exponential backoff: 1min, 2min, 4min, 8min, max 16min
-        let delay_secs = std::cmp::min(60 * (1 << (self.retry_state.failure_count - 1)), 60 * 16);
-        self.retry_state.next_retry = Some(std::time::Instant::now() + std::time::Duration::from_secs(delay_secs));
-        self.fetch_in_flight = false;
-        self.geocode_in_flight = false;
-    }
-
-    // ── fetch-in-flight ───────────────────────────────────────────────────
-
-    pub fn mark_fetch_in_flight(&mut self) {
-        self.fetch_in_flight = true;
-    }
-
-    /// Clear the fetch-in-flight flag without touching snapshot/backoff
-    /// state. Used when a dispatch was attempted but never reached the worker
-    /// (e.g. the command channel was full) so the next tick can retry.
-    pub fn clear_fetch_in_flight(&mut self) {
-        self.fetch_in_flight = false;
-    }
-
-    pub fn fetch_in_flight(&self) -> bool {
-        self.fetch_in_flight
-    }
-
-    // ── geocode-in-flight ────────────────────────────────────────────────
-
-    pub fn mark_geocode_in_flight(&mut self) {
-        self.geocode_in_flight = true;
-    }
-
-    /// Clear the geocode-in-flight flag without touching backoff state.
-    pub fn clear_geocode_in_flight(&mut self) {
-        self.geocode_in_flight = false;
-    }
-
-    pub fn geocode_in_flight(&self) -> bool {
-        self.geocode_in_flight
-    }
-
-    // ── backoff / cadence queries ────────────────────────────────────────
-
-    /// True while a recent failure has placed us inside a backoff window whose
-    /// retry time has not yet elapsed. While true, steady-state (30-min)
-    /// fetches and geocode attempts are suppressed; the scheduler fires a
-    /// retry once `next_retry` is reached instead.
-    pub fn in_backoff(&self) -> bool {
-        match self.retry_state.next_retry {
-            Some(time) => std::time::Instant::now() < time,
-            None => false,
-        }
-    }
-
-    /// Check if a retry is due (backoff window elapsed).
-    pub fn is_retry_due(&self) -> bool {
-        match self.retry_state.next_retry {
-            Some(time) => std::time::Instant::now() >= time,
-            None => false,
-        }
-    }
-
-    /// Check if a steady-state (cadence) fetch is due: not in a backoff
-    /// window, no pending retry, and either we have no snapshot yet or the
-    /// last successful snapshot is older than `interval`.
-    pub fn is_steady_due(&self, interval: std::time::Duration) -> bool {
-        if self.in_backoff() || self.is_retry_due() {
-            return false;
-        }
-        match &self.last_snapshot {
-            None => true,
-            Some(s) => s
-                .fetched_at
-                .elapsed()
-                .map(|d| d >= interval)
-                .unwrap_or(true),
-        }
-    }
-}
-
-impl Default for WeatherStore {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Steady-state weather refresh interval (30 minutes).
-const WEATHER_STEADY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
 // ── Calendar state (slice 6) ─────────────────────────────────────────────────
 
@@ -472,51 +290,6 @@ impl CalendarState {
     }
 }
 
-/// The persisted weather location, read from the config store.
-///
-/// `Known` when both `weather_lat` and `weather_lon` are present and
-/// parseable; `Unknown` otherwise (city-only configuration) — the city is
-/// returned so the scheduler can geocode it to resolve coordinates.
-enum LocationState {
-    Known { lat: f64, lon: f64 },
-    Unknown { city: String },
-}
-
-/// Read the persisted weather location from the config store.
-///
-/// Returns `Known` only when both lat and lon are present and parseable.
-/// Otherwise returns `Unknown` with the persisted city name (falling back to
-/// the compiled default city if even the city is missing — which should not
-/// happen because boot seeding always sets it).
-fn read_weather_location(conn: &Arc<std::sync::Mutex<Connection>>) -> LocationState {
-    let (city, lat_opt, lon_opt) = if let Ok(g) = conn.lock() {
-        let store = crate::database::ConfigStore::new(&*g);
-        let city = store
-            .get("weather_city")
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| crate::config::DEFAULT_WEATHER_CITY.to_string());
-        let lat_opt = store
-            .get("weather_lat")
-            .ok()
-            .flatten()
-            .and_then(|s| s.parse::<f64>().ok());
-        let lon_opt = store
-            .get("weather_lon")
-            .ok()
-            .flatten()
-            .and_then(|s| s.parse::<f64>().ok());
-        (city, lat_opt, lon_opt)
-    } else {
-        (crate::config::DEFAULT_WEATHER_CITY.to_string(), None, None)
-    };
-
-    match (lat_opt, lon_opt) {
-        (Some(lat), Some(lon)) => LocationState::Known { lat, lon },
-        _ => LocationState::Unknown { city },
-    }
-}
-
 /// Decide whether a calendar refresh is due (slice 6) and, if so, dispatch
 /// `Cmd::FetchCalendarEvents` on the tokio worker. Joins the shared 30-min
 /// `RefreshTick` (slice 5) — the weather scheduler timer calls this on the
@@ -601,369 +374,12 @@ fn maybe_dispatch_calendar_fetch(
     }
 }
 
-/// Decide whether a weather action is due and, if so, dispatch it.
-///
-/// This is the single decision point for the weather scheduler. It reads the
-/// persisted location and the [`WeatherStore`] backoff state, then either:
-///
-/// - **Coordinates known**: dispatch `Cmd::FetchWeather` when a fetch is due
-///   (steady 30-min cadence, or a backoff retry). Suppressed while a fetch is
-///   already in flight or while in a backoff window (the retry fires at
-///   `next_retry` instead).
-/// - **Coordinates unknown** (city-only config, not yet geocoded): dispatch
-///   `Cmd::GeocodeCity` to resolve the city into lat/lon. The resolved
-///   coordinates are persisted by the drain timer's `Reply::GeocodeResult`
-///   handler, after which this scheduler switches to the fetch path. Geocode
-///   attempts share the same backoff as fetches, so a failing geocode (e.g.
-///   geocoding API down) backs off rather than hammering.
-///
-/// The relevant in-flight flag is set on dispatch and cleared by the drain
-/// timer when the worker's reply arrives. If `try_send` fails (channel
-/// full/closed) the flag is cleared immediately so the next tick can retry.
-fn maybe_dispatch_weather(
-    cmd_tx: &mpsc::Sender<Cmd>,
-    conn: &Arc<std::sync::Mutex<Connection>>,
-    weather_store: &Arc<std::sync::Mutex<WeatherStore>>,
-) {
-    let location = read_weather_location(conn);
-
-    match location {
-        LocationState::Known { lat, lon } => {
-            // ── Fetch path ───────────────────────────────────────────────
-            let reason: &'static str = match weather_store.lock() {
-                Ok(ws) => {
-                    if ws.fetch_in_flight() {
-                        return;
-                    } else if ws.is_retry_due() {
-                        "retry"
-                    } else if ws.is_steady_due(WEATHER_STEADY_INTERVAL) {
-                        "steady"
-                    } else {
-                        return;
-                    }
-                }
-                Err(_) => return,
-            };
-
-            if let Ok(mut ws) = weather_store.lock() {
-                ws.mark_fetch_in_flight();
-            }
-
-            match cmd_tx.try_send(Cmd::FetchWeather { lat, lon }) {
-                Ok(()) => info!(
-                    reason = reason, lat, lon,
-                    "weather: dispatched FetchWeather command"
-                ),
-                Err(e) => {
-                    warn!(
-                        error = %e,
-                        "weather: could not dispatch FetchWeather (channel full/closed)"
-                    );
-                    if let Ok(mut ws) = weather_store.lock() {
-                        ws.clear_fetch_in_flight();
-                    }
-                }
-            }
-        }
-        LocationState::Unknown { city } => {
-            // ── Geocode path (city-only config) ──────────────────────────
-            // Geocode as soon as we're not in a backoff window or once the
-            // retry is due. Suppressed while a geocode is already in flight.
-            let due = match weather_store.lock() {
-                Ok(ws) => !ws.geocode_in_flight() && (!ws.in_backoff() || ws.is_retry_due()),
-                Err(_) => return,
-            };
-            if !due {
-                return;
-            }
-
-            if let Ok(mut ws) = weather_store.lock() {
-                ws.mark_geocode_in_flight();
-            }
-
-            match cmd_tx.try_send(Cmd::GeocodeCity { city: city.clone() }) {
-                Ok(()) => info!(
-                    city = %city,
-                    "weather: dispatched GeocodeCity command (city-only config)"
-                ),
-                Err(e) => {
-                    warn!(
-                        error = %e,
-                        "weather: could not dispatch GeocodeCity (channel full/closed)"
-                    );
-                    if let Ok(mut ws) = weather_store.lock() {
-                        ws.clear_geocode_in_flight();
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Fetch weather data from Open-Meteo API
-async fn fetch_weather_data(
-    lat: f64,
-    lon: f64,
-    base_url: &str,
-) -> Result<WeatherSnapshot, Box<dyn std::error::Error + Send + Sync>> {
-    // Build the client with explicit timeouts so a wedged endpoint (e.g. TCP
-    // connects but the TLS handshake never completes — observed with
-    // api.open-meteo.com) fails fast instead of hanging the serial tokio
-    // worker for minutes. This lets the exponential backoff in `WeatherStore`
-    // engage promptly and keeps the worker responsive for other commands.
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .connect_timeout(std::time::Duration::from_secs(8))
-        .build()?;
-
-    // Open-Meteo API endpoint for current weather, daily forecast, and
-    // shortwave radiation. The base URL is configurable so the endpoint can
-    // be overridden without a code change.
-    let url = format!(
-        "{base_url}?latitude={lat}&longitude={lon}&current=temperature_2m,wind_speed_10m,wind_direction_10m,relative_humidity_2m,shortwave_radiation,weather_code&daily=temperature_2m_max,temperature_2m_min&forecast_days=2",
-    );
-    
-    let response = client.get(&url).send().await?;
-    let json: JsonValue = response.json().await?;
-    
-    // Parse current weather data
-    let current = json.get("current").ok_or("Missing current data")?;
-    let current_temp = current.get("temperature_2m").and_then(|v| v.as_f64()).unwrap_or(0.0);
-    let wind_speed = current.get("wind_speed_10m").and_then(|v| v.as_f64()).unwrap_or(0.0);
-    let wind_direction = current.get("wind_direction_10m").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-    let humidity = current.get("relative_humidity_2m").and_then(|v| v.as_f64()).unwrap_or(0.0);
-    let shortwave_radiation = current.get("shortwave_radiation").and_then(|v| v.as_f64()).unwrap_or(0.0);
-    let wmo_code = current.get("weather_code").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-    
-    // Parse daily forecast data
-    let daily = json.get("daily").ok_or("Missing daily data")?;
-    let temperatures_max = daily.get("temperature_2m_max").and_then(|v| v.as_array()).ok_or("Missing temperature_2m_max")?;
-    let temperatures_min = daily.get("temperature_2m_min").and_then(|v| v.as_array()).ok_or("Missing temperature_2m_min")?;
-    
-    let today_high = temperatures_max.get(0).and_then(|v| v.as_f64()).unwrap_or(0.0);
-    let today_low = temperatures_min.get(0).and_then(|v| v.as_f64()).unwrap_or(0.0);
-    let tomorrow_high = temperatures_max.get(1).and_then(|v| v.as_f64()).unwrap_or(0.0);
-    let tomorrow_low = temperatures_min.get(1).and_then(|v| v.as_f64()).unwrap_or(0.0);
-    
-    Ok(WeatherSnapshot {
-        current_temp,
-        today_high,
-        today_low,
-        tomorrow_high,
-        tomorrow_low,
-        wind_speed,
-        wind_direction,
-        humidity,
-        shortwave_radiation,
-        wmo_code,
-        fetched_at: SystemTime::now(),
-    })
-}
-
-/// Map a PirateWeather (DarkSky-style) icon string to the nearest WMO weather
-/// code understood by the icon renderer (`weather_icons::wmo_to_slug`).
-/// PirateWeather's icon set is coarser than WMO, so this is a best-effort
-/// approximation.
-fn pirateweather_icon_to_wmo(icon: &str) -> i32 {
-    match icon {
-        "clear-day" | "clear-night" | "wind" | "tornado" => 0,
-        "partly-cloudy-day" | "partly-cloudy-night" => 2,
-        "cloudy" => 3,
-        "fog" => 45,
-        "drizzle" => 51,
-        "rain" => 63,
-        "sleet" => 66,
-        "snow" => 73,
-        "hail" => 96,
-        "thunderstorm" => 95,
-        _ => 0,
-    }
-}
-
-/// Fetch weather data from the PirateWeather API (DarkSky-compatible) as a
-/// fallback when Open-Meteo is unavailable.
-///
-/// Uses `units=ca` so temperature is reported in °C and wind speed in km/h,
-/// matching the units stored in [`WeatherSnapshot`]. PirateWeather does not
-/// provide shortwave radiation, so that field is reported as `0.0` (the
-/// brightness controller treats a missing radiation value as “no sun”, which
-/// is the safe fallback for nighttime / overcast anyway).
-async fn fetch_weather_data_pirateweather(
-    lat: f64,
-    lon: f64,
-    base_url: &str,
-    api_key: &str,
-) -> Result<WeatherSnapshot, Box<dyn std::error::Error + Send + Sync>> {
-    // Same timeout policy as the primary fetch.
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .connect_timeout(std::time::Duration::from_secs(8))
-        .build()?;
-
-    // DarkSky-style endpoint: {base}/{key}/{lat},{lon}?units=ca&exclude=...
-    let url = format!(
-        "{base_url}/{api_key}/{lat},{lon}?units=ca&exclude=minutely,hourly,alerts,flags"
-    );
-
-    let response = client.get(&url).send().await?;
-    let json: JsonValue = response.json().await?;
-
-    let current = json
-        .get("currently")
-        .ok_or("PirateWeather: missing 'currently' object")?;
-    let current_temp = current
-        .get("temperature")
-        .and_then(|v| v.as_f64())
-        .unwrap_or(0.0);
-    let wind_speed = current
-        .get("windSpeed")
-        .and_then(|v| v.as_f64())
-        .unwrap_or(0.0);
-    let wind_direction = current
-        .get("windBearing")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(0) as i32;
-    // PirateWeather reports humidity as a fraction in [0, 1]; the snapshot
-    // stores a percentage.
-    let humidity = current
-        .get("humidity")
-        .and_then(|v| v.as_f64())
-        .unwrap_or(0.0)
-        * 100.0;
-    let icon = current
-        .get("icon")
-        .and_then(|v| v.as_str())
-        .unwrap_or("clear-day");
-    let wmo_code = pirateweather_icon_to_wmo(icon);
-
-    let daily = json
-        .get("daily")
-        .ok_or("PirateWeather: missing 'daily' object")?;
-    let data = daily
-        .get("data")
-        .and_then(|v| v.as_array())
-        .ok_or("PirateWeather: missing 'daily.data' array")?;
-    let today = data
-        .get(0)
-        .ok_or("PirateWeather: 'daily.data' has no today entry")?;
-    // Tomorrow may be absent near the end of the forecast window; fall back to
-    // today's values rather than failing the whole fetch.
-    let tomorrow = data.get(1).unwrap_or(today);
-    let today_high = today
-        .get("temperatureHigh")
-        .and_then(|v| v.as_f64())
-        .unwrap_or(0.0);
-    let today_low = today
-        .get("temperatureLow")
-        .and_then(|v| v.as_f64())
-        .unwrap_or(0.0);
-    let tomorrow_high = tomorrow
-        .get("temperatureHigh")
-        .and_then(|v| v.as_f64())
-        .unwrap_or(today_high);
-    let tomorrow_low = tomorrow
-        .get("temperatureLow")
-        .and_then(|v| v.as_f64())
-        .unwrap_or(today_low);
-
-    Ok(WeatherSnapshot {
-        current_temp,
-        today_high,
-        today_low,
-        tomorrow_high,
-        tomorrow_low,
-        wind_speed,
-        wind_direction,
-        humidity,
-        shortwave_radiation: 0.0,
-        wmo_code,
-        fetched_at: SystemTime::now(),
-    })
-}
-
-/// Fetch weather data, trying the primary provider (Open-Meteo) first and
-/// falling back to PirateWeather when an API key is configured and the
-/// primary fetch fails.
-///
-/// This is the single entry point used by the tokio worker's `FetchWeather`
-/// arm. When no PirateWeather key is configured, behaviour is identical to
-/// calling `fetch_weather_data` directly.
-async fn fetch_weather_with_fallback(
-    lat: f64,
-    lon: f64,
-    cfg: &crate::config::WeatherConfig,
-) -> Result<WeatherSnapshot, Box<dyn std::error::Error + Send + Sync>> {
-    match fetch_weather_data(lat, lon, &cfg.open_meteo_url).await {
-        Ok(snapshot) => Ok(snapshot),
-        Err(primary_err) => {
-            if let Some(key) = cfg.pirateweather_api_key.as_deref() {
-                warn!(
-                    error = %primary_err,
-                    "primary weather fetch (Open-Meteo) failed; trying PirateWeather fallback"
-                );
-                match fetch_weather_data_pirateweather(
-                    lat,
-                    lon,
-                    &cfg.pirateweather_url,
-                    key,
-                )
-                .await
-                {
-                    Ok(snapshot) => {
-                        info!(
-                            temp = snapshot.current_temp,
-                            wmo = snapshot.wmo_code,
-                            "weather fetch successful via PirateWeather fallback"
-                        );
-                        Ok(snapshot)
-                    }
-                    Err(fallback_err) => {
-                        warn!(error = %fallback_err, "PirateWeather fallback also failed");
-                        Err(format!(
-                            "primary (Open-Meteo): {primary_err}; fallback (PirateWeather): {fallback_err}"
-                        )
-                        .into())
-                    }
-                }
-            } else {
-                Err(primary_err)
-            }
-        }
-    }
-}
-
-/// Fetch geocoding data from Open-Meteo Geocoding API
-async fn fetch_geocoding_data(city: &str) -> Result<(f64, f64, String), Box<dyn std::error::Error + Send + Sync>> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .connect_timeout(std::time::Duration::from_secs(8))
-        .build()?;
-    
-    // Open-Meteo Geocoding API endpoint
-    let url = format!(
-        "https://geocoding-api.open-meteo.com/v1/search?name={}&count=1&language=en&format=json",
-        city
-    );
-    
-    let response = client.get(&url).send().await?;
-    let json: JsonValue = response.json().await?;
-    
-    // Parse geocoding results
-    let results = json.get("results").and_then(|v| v.as_array()).ok_or("Missing results")?;
-    let first_result = results.get(0).ok_or("No geocoding results found")?;
-    
-    let lat = first_result.get("latitude").and_then(|v| v.as_f64()).ok_or("Missing latitude")?;
-    let lon = first_result.get("longitude").and_then(|v| v.as_f64()).ok_or("Missing longitude")?;
-    let name = first_result.get("name").and_then(|v| v.as_str()).ok_or("Missing name")?.to_string();
-    
-    Ok((lat, lon, name))
-}
 
 // ── Episode-FSM Mopidy control (channel-backed, task 9.1) ────────────────────
 
 /// [`MopidyControl`] backed by the cross-thread `Cmd` channel.
 ///
-/// Replaces the slice-0 [`crate::episode::NoopMopidyControl`] no-op. Playback
+/// Playback
 /// commands are issued fire-and-forget on the main thread as [`Cmd::CallMopidy`]
 /// envelopes (the tokio worker owns the live Mopidy WS client). The FSM never
 /// blocks awaiting a reply (design D4: optimistic transition with correction).
@@ -1320,7 +736,6 @@ pub async fn command_dispatcher(
     reply_tx: mpsc::Sender<Reply>,
     client: MopidyClient,
     weather_cfg: Arc<crate::config::WeatherConfig>,
-    calendar_cfg: Arc<crate::config::CalendarConfig>,
 ) -> CmdLoopResult {
     // Set up signal listeners for SIGTERM (systemd stop) and SIGINT (Ctrl+C).
     let mut sigterm = unix_signal(SignalKind::terminate())
@@ -1929,22 +1344,56 @@ fn push_media_to_ui(
     }
 }
 
-/// The Mopidy WS client and its connection-state-forwarding task are spawned
-/// *inside* the worker runtime (via `block_on`) — `MopidyWsClient::spawn`
-/// calls `tokio::spawn`, which requires an active runtime context, so it must
-/// run on the worker thread, not on main.
-fn spawn_tokio_worker(
+/// Owned inputs required to spawn the tokio worker thread. Bundling these keeps
+/// `spawn_tokio_worker` from taking ten positional arguments.
+struct WorkerConfig {
     cmd_rx: mpsc::Receiver<Cmd>,
     reply_tx: mpsc::Sender<Reply>,
     mopidy_ws_url: String,
     mopidy_event_tx: tokio_mpsc::Sender<mopidy_client::MopidyEvent>,
     mopidy_reply_tx: tokio_mpsc::Sender<mopidy_client::transport::JsonRpcMessage>,
     weather_cfg: Arc<crate::config::WeatherConfig>,
-    calendar_cfg: Arc<crate::config::CalendarConfig>,
     web_sender: crate::web_config::WebCommandSender,
     axum_bind_addr: std::net::SocketAddr,
     tls_cert: Option<crate::web::tls::TlsCert>,
-) -> JoinHandle<()> {
+}
+
+/// Shared handles threaded into the reply- and web-dispatch functions. Owned by
+/// the drain-timer closure; passed as one `&DomainCtx` to collapse the previous
+/// 10–11-argument parameter lists.
+struct DomainCtx<'a> {
+    episode_ctl: &'a std::sync::Mutex<EpisodeController<ChannelMopidyControl>>,
+    weather_store: &'a Arc<Mutex<WeatherStore>>,
+    conn: &'a SharedConnection,
+    cmd_tx: &'a mpsc::Sender<Cmd>,
+    calendar_state: &'a Arc<Mutex<CalendarState>>,
+    secrets: &'a Arc<Mutex<crate::secrets::Secrets>>,
+    secrets_path: &'a str,
+    calendar_cfg: &'a Arc<crate::config::CalendarConfig>,
+    media_state: &'a Arc<Mutex<MediaState>>,
+    display: &'a Arc<Mutex<DisplayController>>,
+    web_sender: &'a crate::web_config::WebCommandSender,
+    web_port: u16,
+    fingerprint: &'a str,
+    ui_weak: &'a slint::Weak<AppWindow>,
+}
+
+/// The Mopidy WS client and its connection-state-forwarding task are spawned
+/// *inside* the worker runtime (via `block_on`) — `MopidyWsClient::spawn`
+/// calls `tokio::spawn`, which requires an active runtime context, so it must
+/// run on the worker thread, not on main.
+fn spawn_tokio_worker(cfg: WorkerConfig) -> JoinHandle<()> {
+    let WorkerConfig {
+        cmd_rx,
+        reply_tx,
+        mopidy_ws_url,
+        mopidy_event_tx,
+        mopidy_reply_tx,
+        weather_cfg,
+        web_sender,
+        axum_bind_addr,
+        tls_cert,
+    } = cfg;
     std::thread::Builder::new()
         .name("tokio-worker".into())
         .spawn(move || {
@@ -2011,7 +1460,7 @@ fn spawn_tokio_worker(
                 };
 
                 // Run the command dispatcher with the live MopidyClient handle.
-                let result = command_dispatcher(cmd_rx, reply_tx, client, weather_cfg, calendar_cfg).await;
+                let result = command_dispatcher(cmd_rx, reply_tx, client, weather_cfg).await;
                 info!(result = ?result, "tokio command dispatcher exited");
 
                 // Signal the web server to shut down gracefully.
@@ -2034,6 +1483,361 @@ fn spawn_tokio_worker(
 /// The returned [`JoinHandle`] can be `.join()`d to wait for the tokio worker
 /// to finish; in normal operation the handle is parked (the application lives
 /// as long as the Slint event loop runs).
+/// Wire every `AppWindow` UI callback (dismiss/snooze, theme/mode, wake-on-touch,
+/// calendar pairing, web pairing, media transport, and the quick-controls
+/// overlay) onto the shared `Arc` handles. Runs once at bootstrap.
+fn wire_ui_callbacks(
+    app_window: &AppWindow,
+    episode_ctl: Arc<Mutex<EpisodeController<ChannelMopidyControl>>>,
+    display_ctl: Arc<Mutex<DisplayController>>,
+    theme_controller: Arc<Mutex<ThemeController>>,
+    conn: SharedConnection,
+    calendar_state: Arc<Mutex<CalendarState>>,
+    calendar_cfg: Arc<crate::config::CalendarConfig>,
+    media_state: Arc<Mutex<MediaState>>,
+    cmd_sender: mpsc::Sender<Cmd>,
+    ui_web_sender: crate::web_config::WebCommandSender,
+) {
+    // Task 7.3: a tap on the alarm overlay (`AlarmPanel`) invokes the
+    // `dismiss-requested` callback, which calls `EpisodeController::dismiss()`
+    // directly on main (the FSM lives on main per design D4/D8) and restores
+    // the UI to Idle. This does not route through the `Cmd` channel — the
+    // episode FSM is owned by main.
+    {
+        let ctl = Arc::clone(&episode_ctl);
+        let dc = Arc::clone(&display_ctl);
+        let weak = app_window.as_weak();
+        app_window.on_dismiss_requested(move || {
+            if let Ok(mut ctl) = ctl.lock() {
+                ctl.dismiss();
+            }
+            // Slice 4: signal the display controller that the episode ended.
+            if let Ok(mut dc) = dc.lock() {
+                dc.set_episode_active(false);
+            }
+            // Optimistically restore the UI to Idle (the FSM is now `Dismissed`).
+            if let Some(w) = weak.upgrade() {
+                w.set_episode_firing(false);
+            }
+        });
+    }
+
+    // Slice 2 / D8: the snooze button on the alarm overlay invokes
+    // `EpisodeController::snooze(DEFAULT_SNOOZE_DURATION)`. The drain timer
+    // reflects `is_firing()` (false during `Snoozing`) into `episode-firing`
+    // on the next tick, so the overlay hides without further wiring here.
+    {
+        let ctl = Arc::clone(&episode_ctl);
+        app_window.on_snooze_requested(move || {
+            if let Ok(mut ctl) = ctl.lock() {
+                ctl.snooze(crate::episode::DEFAULT_SNOOZE_DURATION);
+            }
+        });
+    }
+
+    // Settings panel: tap to cycle theme.
+    {
+        let ctl = Arc::clone(&theme_controller);
+        let weak = app_window.as_weak();
+        app_window.on_theme_tapped(move || {
+            protected_tick(|| {
+                if let Ok(mut ctl) = ctl.lock() {
+                    ctl.cycle_theme();
+                    if let Some(w) = weak.upgrade() {
+                        ctl.push(&w);
+                    }
+                }
+            });
+        });
+    }
+
+    // Settings panel: tap to cycle mode.
+    {
+        let ctl = Arc::clone(&theme_controller);
+        let weak = app_window.as_weak();
+        app_window.on_mode_tapped(move || {
+            protected_tick(|| {
+                if let Ok(mut ctl) = ctl.lock() {
+                    ctl.cycle_mode();
+                    if let Some(w) = weak.upgrade() {
+                        ctl.push(&w);
+                    }
+                }
+            });
+        });
+    }
+
+    // Slice 4: any touch on the panel surface runs wake-on-touch (and resets
+    // the 10 s idle timer while the display is on during bedtime).
+    {
+        let dc = Arc::clone(&display_ctl);
+        app_window.on_touched(move || {
+            protected_tick(|| {
+                if let Ok(mut dc) = dc.lock() {
+                    dc.on_touch();
+                }
+            });
+        });
+    }
+
+    // Slice 6: Settings panel — tap "Calendars" card to start Google
+    // device-flow pairing. Dispatches `Cmd::PairDeviceFlow` to the tokio
+    // worker; the worker emits `Reply::DeviceCode` (QR) then
+    // `Reply::DeviceFlowResult` (token / error).
+    {
+        let cmd_tx = cmd_sender.clone();
+        let calendar_cfg_ref = Arc::clone(&calendar_cfg);
+        let calendar_state_ref = Arc::clone(&calendar_state);
+        let weak = app_window.as_weak();
+        app_window.on_pair_calendars_tapped(move || {
+            protected_tick(|| {
+                // Don't stack a second pairing if one is in flight.
+                if calendar_state_ref
+                    .lock()
+                    .map(|s| s.pairing_in_flight() || s.fetch_in_flight())
+                    .unwrap_or(false)
+                {
+                    return;
+                }
+                let (client_id, client_secret) =
+                    match (&calendar_cfg_ref.client_id, &calendar_cfg_ref.client_secret) {
+                        (Some(id), Some(sec)) => (id.clone(), sec.clone()),
+                        _ => {
+                            warn!("calendar pairing requested but no client_id/secret configured");
+                            if let Some(w) = weak.upgrade() {
+                                let global = w.global::<ThemeGlobal>();
+                                global.set_calendar_repair_needed(true);
+                            }
+                            return;
+                        }
+                    };
+                match cmd_tx.try_send(Cmd::PairDeviceFlow {
+                    client_id,
+                    client_secret,
+                    oauth_device_url: calendar_cfg_ref.oauth_device_url.clone(),
+                    oauth_token_url: calendar_cfg_ref.oauth_token_url.clone(),
+                }) {
+                    Ok(()) => {
+                        if let Ok(mut st) = calendar_state_ref.lock() {
+                            st.mark_pairing_in_flight();
+                        }
+                        if let Some(w) = weak.upgrade() {
+                            let global = w.global::<ThemeGlobal>();
+                            global.set_pairing_in_progress(true);
+                        }
+                        info!("calendar: dispatched PairDeviceFlow");
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "calendar: could not dispatch PairDeviceFlow");
+                    }
+                }
+            });
+        });
+    }
+
+    // Slice 8: Settings → Advanced → tap "Web Config" to generate a pairing
+    // QR on the Pi screen. The phone scans it (token + cert fingerprint) to
+    // pair. We only send `WebCmd::Pair`; the existing main-thread
+    // `dispatch_web_cmd` (reached via the main loop's `web_cmd_rx.try_recv`)
+    // generates the token, renders the QR, and pushes it to the Slint globals.
+    // This runs on the Slint UI thread, so it must NOT touch the Tokio runtime.
+    {
+        let web_sender_ref = ui_web_sender.clone();
+        app_window.on_pair_web_tapped(move || {
+            if web_sender_ref
+                .try_send(crate::web_config::WebCmd::Pair {
+                    reply: tokio::sync::oneshot::channel().0,
+                })
+                .is_err()
+            {
+                warn!("web: could not dispatch WebCmd::Pair (channel closed)");
+            }
+        });
+    }
+
+    // ── Slice 7: media-panel + quick-controls overlay callbacks ──────────
+    //
+    // Favorite tap (index): resolve from the cached favorites list and either
+    // play (non-feed) or browse the feed (podcast). Episode tap (uri): play
+    // the episode. Transport tap: dispatch per TransportCaps via Mopidy calls.
+    {
+        let cmd_tx = cmd_sender.clone();
+        let conn_ref = Arc::clone(&conn);
+        let media_ref = Arc::clone(&media_state);
+        let weak = app_window.as_weak();
+        app_window.on_favorite_tapped(move |idx| {
+            protected_tick(|| {
+                let fav = {
+                    let ms = media_ref.lock();
+                    ms.ok().and_then(|m| {
+                        m.favorites.get(idx as usize).cloned()
+                    })
+                };
+                let Some(fav) = fav else { return };
+                if fav.source.is_feed() {
+                    // Expand: dispatch a feed browse; mark this favorite
+                    // expanded so the panel shows the episodes on reply.
+                    if let Ok(mut ms) = media_ref.lock() {
+                        ms.expanded_feed_id = Some(fav.id.clone());
+                        ms.feed_episodes.clear();
+                    }
+                    let _ = cmd_tx.try_send(Cmd::BrowseFeed {
+                        feed_uri: fav.source.uri().to_string(),
+                    });
+                } else {
+                    // Tap-to-play: dispatch a single PlayUri so the worker
+                    // can sequence clear → add → settle → play (avoids the
+                    // add/play race where immediate play no-ops).
+                    let _ = cmd_tx.try_send(Cmd::PlayUri {
+                        uri: fav.source.uri().to_string(),
+                    });
+                    if let Ok(mut ms) = media_ref.lock() {
+                        ms.now_playing = Some((fav.name.clone(), String::new()));
+                        // Set transport caps from the active source; the state
+                        // poll reconciles media-playing once Mopidy reports
+                        // PLAYING.
+                        ms.caps = crate::media::TransportCaps::for_source(&fav.source);
+                        // Mark buffering until the play sequence completes and
+                        // Mopidy reports playing.
+                        ms.buffering = true;
+                        ms.buffering_deadline =
+                            Some(std::time::Instant::now() + std::time::Duration::from_secs(15));
+                    }
+                }
+                let _ = conn_ref; // (favorites re-read on the push tick)
+                let _ = &weak;
+            });
+        });
+
+        let cmd_tx = cmd_sender.clone();
+        let media_ref = Arc::clone(&media_state);
+        app_window.on_episode_tapped(move |uri| {
+            protected_tick(|| {
+                // The episode URI from Mopidy browse is a podcast+https://...
+                // URI; play it via the sequenced PlayUri path (clear → add →
+                // settle → play) to avoid the add/play race.
+                let uri_string = uri.to_string();
+                let _ = cmd_tx.try_send(Cmd::PlayUri { uri: uri_string.clone() });
+                if let Ok(mut ms) = media_ref.lock() {
+                    // Podcast episodes have full transport caps.
+                    ms.caps = crate::media::TransportCaps::for_source(
+                        &crate::media::AudioSource::PodcastFeed(String::new()),
+                    );
+                    // Look up the episode name and the podcast (favorite) name.
+                    // The expanded_feed_id indicates which podcast was expanded.
+                    let episode_name = ms
+                        .feed_episodes
+                        .iter()
+                        .find(|ep| ep.uri == uri_string)
+                        .map(|ep| ep.name.clone())
+                        .unwrap_or_else(|| "Unknown episode".to_string());
+                    let podcast_name = ms
+                        .expanded_feed_id
+                        .as_ref()
+                        .and_then(|id| {
+                            ms.favorites
+                                .iter()
+                                .find(|fav| &fav.id == id)
+                                .map(|fav| fav.name.clone())
+                        })
+                        .unwrap_or_else(|| "Unknown podcast".to_string());
+                    // Format: "Podcast — Episode"
+                    ms.now_playing =
+                        Some((format!("{} — {}", podcast_name, episode_name), String::new()));
+                    ms.buffering = true;
+                    ms.buffering_deadline =
+                        Some(std::time::Instant::now() + std::time::Duration::from_secs(15));
+                }
+            });
+        });
+
+        let cmd_tx = cmd_sender.clone();
+        let media_ref = Arc::clone(&media_state);
+        app_window.on_transport_tapped(move |cmd| {
+            protected_tick(|| {
+                let caps = media_ref
+                    .lock()
+                    .ok()
+                    .map(|m| m.caps)
+                    .unwrap_or_default();
+                let cmd_enum = match cmd.as_str() {
+                    "play" => crate::media::TransportCmd::Play,
+                    "pause" => crate::media::TransportCmd::Pause,
+                    "stop" => crate::media::TransportCmd::Stop,
+                    "next" => crate::media::TransportCmd::Next,
+                    "previous" => crate::media::TransportCmd::Previous,
+                    _ => return,
+                };
+                // Resolve against the active source's caps. We need a source
+                // to derive radio-pause=stop; reconstruct from stored caps only
+                // (a Radio caps pattern signals radio).
+                let synthetic_source = if !caps.pause && caps.stop {
+                    crate::media::AudioSource::Radio(String::new())
+                } else {
+                    crate::media::AudioSource::Spotify(String::new())
+                };
+                if let Some(call) = crate::media::resolve_transport(cmd_enum, caps, &synthetic_source) {
+                    let _ = cmd_tx.try_send(Cmd::CallMopidy {
+                        method: call.method.to_string(),
+                        params: call.params,
+                    });
+                }
+            });
+        });
+    }
+
+    // Slice 7 / D3: quick-controls overlay open/close + sliders.
+    {
+        let dc_ref = Arc::clone(&display_ctl);
+        let media_ref = Arc::clone(&media_state);
+        app_window.on_quick_controls_requested(move || {
+            protected_tick(|| {
+                if let Ok(mut dc) = dc_ref.lock() {
+                    dc.suspend_wake_timer();
+                }
+                if let Ok(mut ms) = media_ref.lock() {
+                    ms.overlay_visible = true;
+                    ms.overlay_idle_deadline =
+                        Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
+                }
+            });
+        });
+
+        let dc_ref = Arc::clone(&display_ctl);
+        let media_ref = Arc::clone(&media_state);
+        app_window.on_quick_dismiss_requested(move || {
+            protected_tick(|| {
+                if let Ok(mut dc) = dc_ref.lock() {
+                    dc.resume_wake_timer();
+                }
+                if let Ok(mut ms) = media_ref.lock() {
+                    ms.overlay_visible = false;
+                    ms.overlay_idle_deadline = None;
+                }
+            });
+        });
+
+        let cmd_tx = cmd_sender.clone();
+        app_window.on_quick_volume_changed(move |vol| {
+            protected_tick(|| {
+                let _ = cmd_tx.try_send(Cmd::CallMopidy {
+                    method: "playback.set_volume".to_string(),
+                    params: serde_json::json!({ "volume": vol }),
+                });
+            });
+        });
+
+        let dc_ref = Arc::clone(&display_ctl);
+        app_window.on_quick_brightness_changed(move |b| {
+            protected_tick(|| {
+                if let Ok(mut dc) = dc_ref.lock() {
+                    dc.set_brightness_target(b as u8);
+                }
+            });
+        });
+    }
+}
+
 pub fn bootstrap(conn: SharedConnection) -> (JoinHandle<()>, AppWindow, AppTimers) {
     let cfg = Config::load();
 
@@ -2110,18 +1914,17 @@ pub fn bootstrap(conn: SharedConnection) -> (JoinHandle<()>, AppWindow, AppTimer
     };
 
     // Spawn tokio worker on a dedicated thread (task 2.2).
-    let worker_handle = spawn_tokio_worker(
-        tokio_handles.cmd_receiver,
-        tokio_handles.reply_sender,
-        cfg.mopidy_ws_url.clone(),
+    let worker_handle = spawn_tokio_worker(WorkerConfig {
+        cmd_rx: tokio_handles.cmd_receiver,
+        reply_tx: tokio_handles.reply_sender,
+        mopidy_ws_url: cfg.mopidy_ws_url.clone(),
         mopidy_event_tx,
         mopidy_reply_tx,
-        Arc::clone(&weather_cfg),
-        Arc::clone(&calendar_cfg),
+        weather_cfg: Arc::clone(&weather_cfg),
         web_sender,
         axum_bind_addr,
-        tls_cert.clone(),
-    );
+        tls_cert: tls_cert.clone(),
+    });
 
     info!("tokio worker thread spawned successfully");
 
@@ -2130,8 +1933,7 @@ pub fn bootstrap(conn: SharedConnection) -> (JoinHandle<()>, AppWindow, AppTimer
     // Create the episode controller so the shutdown handler can call
     // `shutdown_restore()` (task 6.5) before draining the Cmd channel and
     // exiting. Its [`MopidyControl`] seam is the channel-backed
-    // [`ChannelMopidyControl`] (the slice-0 `NoopMopidyControl` no-op is
-    // replaced by group 9.1).
+    // [`ChannelMopidyControl`].
     //
     // Wrapped in `Arc<Mutex<..>>` (task 7.3) so the dismiss tap handler —
     // registered on the `AppWindow` below — the drain timer, and the
@@ -2258,48 +2060,11 @@ pub fn bootstrap(conn: SharedConnection) -> (JoinHandle<()>, AppWindow, AppTimer
     // and the dismiss callback remain valid.
     let app_window = AppWindow::new().expect("failed to create AppWindow");
 
-    // Task 7.3: a tap on the alarm overlay (`AlarmPanel`) invokes the
-    // `dismiss-requested` callback, which calls `EpisodeController::dismiss()`
-    // directly on main (the FSM lives on main per design D4/D8) and restores
-    // the UI to Idle. This does not route through the `Cmd` channel — the
-    // episode FSM is owned by main.
-    {
-        let ctl = Arc::clone(&episode_ctl);
-        let dc = Arc::clone(&display_ctl);
-        let weak = app_window.as_weak();
-        app_window.on_dismiss_requested(move || {
-            if let Ok(mut ctl) = ctl.lock() {
-                ctl.dismiss();
-            }
-            // Slice 4: signal the display controller that the episode ended.
-            if let Ok(mut dc) = dc.lock() {
-                dc.set_episode_active(false);
-            }
-            // Optimistically restore the UI to Idle (the FSM is now `Dismissed`).
-            if let Some(w) = weak.upgrade() {
-                w.set_episode_firing(false);
-            }
-        });
-    }
-
-    // Slice 2 / D8: the snooze button on the alarm overlay invokes
-    // `EpisodeController::snooze(DEFAULT_SNOOZE_DURATION)`. The drain timer
-    // reflects `is_firing()` (false during `Snoozing`) into `episode-firing`
-    // on the next tick, so the overlay hides without further wiring here.
-    {
-        let ctl = Arc::clone(&episode_ctl);
-        app_window.on_snooze_requested(move || {
-            if let Ok(mut ctl) = ctl.lock() {
-                ctl.snooze(crate::episode::DEFAULT_SNOOZE_DURATION);
-            }
-        });
-    }
-
     // Weak handle captured by the drain timer (task 7.2): each tick reflects
     // `EpisodeController::is_firing()` into the `episode-firing` property so
     // the overlay shows/hides and the nav container / swipe are gated.
     let ui_weak = app_window.as_weak();
-
+    
     // ── Runtime theme controller + live clock timer (slice 3) ────────────────
     //
     // Theme selection and mode are loaded from `kv_config`, pushed into the
@@ -2308,318 +2073,25 @@ pub fn bootstrap(conn: SharedConnection) -> (JoinHandle<()>, AppWindow, AppTimer
     let theme_controller = Arc::new(Mutex::new(
         ThemeController::new(Arc::clone(&conn), Arc::clone(&display_ctl)),
     ));
-
+    
     // Push the initially loaded theme into Slint.
     {
         let ctl = theme_controller.lock().expect("theme mutex poisoned");
         ctl.push(&app_window);
     }
 
-    // Settings panel: tap to cycle theme.
-    {
-        let ctl = Arc::clone(&theme_controller);
-        let weak = app_window.as_weak();
-        app_window.on_theme_tapped(move || {
-            protected_tick(|| {
-                if let Ok(mut ctl) = ctl.lock() {
-                    ctl.cycle_theme();
-                    if let Some(w) = weak.upgrade() {
-                        ctl.push(&w);
-                    }
-                }
-            });
-        });
-    }
-
-    // Settings panel: tap to cycle mode.
-    {
-        let ctl = Arc::clone(&theme_controller);
-        let weak = app_window.as_weak();
-        app_window.on_mode_tapped(move || {
-            protected_tick(|| {
-                if let Ok(mut ctl) = ctl.lock() {
-                    ctl.cycle_mode();
-                    if let Some(w) = weak.upgrade() {
-                        ctl.push(&w);
-                    }
-                }
-            });
-        });
-    }
-
-    // Slice 4: any touch on the panel surface runs wake-on-touch (and resets
-    // the 10 s idle timer while the display is on during bedtime).
-    {
-        let dc = Arc::clone(&display_ctl);
-        app_window.on_touched(move || {
-            protected_tick(|| {
-                if let Ok(mut dc) = dc.lock() {
-                    dc.on_touch();
-                }
-            });
-        });
-    }
-
-    // Slice 6: Settings panel — tap "Calendars" card to start Google
-    // device-flow pairing. Dispatches `Cmd::PairDeviceFlow` to the tokio
-    // worker; the worker emits `Reply::DeviceCode` (QR) then
-    // `Reply::DeviceFlowResult` (token / error).
-    {
-        let cmd_tx = cmd_sender_for_weather.clone();
-        let calendar_cfg_ref = Arc::clone(&calendar_cfg);
-        let calendar_state_ref = Arc::clone(&calendar_state);
-        let weak = app_window.as_weak();
-        app_window.on_pair_calendars_tapped(move || {
-            protected_tick(|| {
-                // Don't stack a second pairing if one is in flight.
-                if calendar_state_ref
-                    .lock()
-                    .map(|s| s.pairing_in_flight() || s.fetch_in_flight())
-                    .unwrap_or(false)
-                {
-                    return;
-                }
-                let (client_id, client_secret) =
-                    match (&calendar_cfg_ref.client_id, &calendar_cfg_ref.client_secret) {
-                        (Some(id), Some(sec)) => (id.clone(), sec.clone()),
-                        _ => {
-                            warn!("calendar pairing requested but no client_id/secret configured");
-                            if let Some(w) = weak.upgrade() {
-                                let global = w.global::<ThemeGlobal>();
-                                global.set_calendar_repair_needed(true);
-                            }
-                            return;
-                        }
-                    };
-                match cmd_tx.try_send(Cmd::PairDeviceFlow {
-                    client_id,
-                    client_secret,
-                    oauth_device_url: calendar_cfg_ref.oauth_device_url.clone(),
-                    oauth_token_url: calendar_cfg_ref.oauth_token_url.clone(),
-                }) {
-                    Ok(()) => {
-                        if let Ok(mut st) = calendar_state_ref.lock() {
-                            st.mark_pairing_in_flight();
-                        }
-                        if let Some(w) = weak.upgrade() {
-                            let global = w.global::<ThemeGlobal>();
-                            global.set_pairing_in_progress(true);
-                        }
-                        info!("calendar: dispatched PairDeviceFlow");
-                    }
-                    Err(e) => {
-                        warn!(error = %e, "calendar: could not dispatch PairDeviceFlow");
-                    }
-                }
-            });
-        });
-    }
-
-    // Slice 8: Settings → Advanced → tap "Web Config" to generate a pairing
-    // QR on the Pi screen. The phone scans it (token + cert fingerprint) to
-    // pair. We only send `WebCmd::Pair`; the existing main-thread
-    // `dispatch_web_cmd` (reached via the main loop's `web_cmd_rx.try_recv`)
-    // generates the token, renders the QR, and pushes it to the Slint globals.
-    // This runs on the Slint UI thread, so it must NOT touch the Tokio runtime.
-    {
-        let web_sender_ref = ui_web_sender.clone();
-        app_window.on_pair_web_tapped(move || {
-            if web_sender_ref
-                .try_send(crate::web_config::WebCmd::Pair {
-                    reply: tokio::sync::oneshot::channel().0,
-                })
-                .is_err()
-            {
-                warn!("web: could not dispatch WebCmd::Pair (channel closed)");
-            }
-        });
-    }
-
-    // ── Slice 7: media-panel + quick-controls overlay callbacks ──────────
-    //
-    // Favorite tap (index): resolve from the cached favorites list and either
-    // play (non-feed) or browse the feed (podcast). Episode tap (uri): play
-    // the episode. Transport tap: dispatch per TransportCaps via Mopidy calls.
-    {
-        let cmd_tx = cmd_sender_for_weather.clone();
-        let conn_ref = Arc::clone(&conn);
-        let media_ref = Arc::clone(&media_state);
-        let weak = app_window.as_weak();
-        app_window.on_favorite_tapped(move |idx| {
-            protected_tick(|| {
-                let fav = {
-                    let ms = media_ref.lock();
-                    ms.ok().and_then(|m| {
-                        m.favorites.get(idx as usize).cloned()
-                    })
-                };
-                let Some(fav) = fav else { return };
-                if fav.source.is_feed() {
-                    // Expand: dispatch a feed browse; mark this favorite
-                    // expanded so the panel shows the episodes on reply.
-                    if let Ok(mut ms) = media_ref.lock() {
-                        ms.expanded_feed_id = Some(fav.id.clone());
-                        ms.feed_episodes.clear();
-                    }
-                    let _ = cmd_tx.try_send(Cmd::BrowseFeed {
-                        feed_uri: fav.source.uri().to_string(),
-                    });
-                } else {
-                    // Tap-to-play: dispatch a single PlayUri so the worker
-                    // can sequence clear → add → settle → play (avoids the
-                    // add/play race where immediate play no-ops).
-                    let _ = cmd_tx.try_send(Cmd::PlayUri {
-                        uri: fav.source.uri().to_string(),
-                    });
-                    if let Ok(mut ms) = media_ref.lock() {
-                        ms.now_playing = Some((fav.name.clone(), String::new()));
-                        // Set transport caps from the active source; the state
-                        // poll reconciles media-playing once Mopidy reports
-                        // PLAYING.
-                        ms.caps = crate::media::TransportCaps::for_source(&fav.source);
-                        // Mark buffering until the play sequence completes and
-                        // Mopidy reports playing.
-                        ms.buffering = true;
-                        ms.buffering_deadline =
-                            Some(std::time::Instant::now() + std::time::Duration::from_secs(15));
-                    }
-                }
-                let _ = conn_ref; // (favorites re-read on the push tick)
-                let _ = &weak;
-            });
-        });
-
-        let cmd_tx = cmd_sender_for_weather.clone();
-        let media_ref = Arc::clone(&media_state);
-        app_window.on_episode_tapped(move |uri| {
-            protected_tick(|| {
-                // The episode URI from Mopidy browse is a podcast+https://...
-                // URI; play it via the sequenced PlayUri path (clear → add →
-                // settle → play) to avoid the add/play race.
-                let uri_string = uri.to_string();
-                let _ = cmd_tx.try_send(Cmd::PlayUri { uri: uri_string.clone() });
-                if let Ok(mut ms) = media_ref.lock() {
-                    // Podcast episodes have full transport caps.
-                    ms.caps = crate::media::TransportCaps::for_source(
-                        &crate::media::AudioSource::PodcastFeed(String::new()),
-                    );
-                    // Look up the episode name and the podcast (favorite) name.
-                    // The expanded_feed_id indicates which podcast was expanded.
-                    let episode_name = ms
-                        .feed_episodes
-                        .iter()
-                        .find(|ep| ep.uri == uri_string)
-                        .map(|ep| ep.name.clone())
-                        .unwrap_or_else(|| "Unknown episode".to_string());
-                    let podcast_name = ms
-                        .expanded_feed_id
-                        .as_ref()
-                        .and_then(|id| {
-                            ms.favorites
-                                .iter()
-                                .find(|fav| &fav.id == id)
-                                .map(|fav| fav.name.clone())
-                        })
-                        .unwrap_or_else(|| "Unknown podcast".to_string());
-                    // Format: "Podcast — Episode"
-                    ms.now_playing =
-                        Some((format!("{} — {}", podcast_name, episode_name), String::new()));
-                    ms.buffering = true;
-                    ms.buffering_deadline =
-                        Some(std::time::Instant::now() + std::time::Duration::from_secs(15));
-                }
-            });
-        });
-
-        let cmd_tx = cmd_sender_for_weather.clone();
-        let media_ref = Arc::clone(&media_state);
-        app_window.on_transport_tapped(move |cmd| {
-            protected_tick(|| {
-                let caps = media_ref
-                    .lock()
-                    .ok()
-                    .map(|m| m.caps)
-                    .unwrap_or_default();
-                let cmd_enum = match cmd.as_str() {
-                    "play" => crate::media::TransportCmd::Play,
-                    "pause" => crate::media::TransportCmd::Pause,
-                    "stop" => crate::media::TransportCmd::Stop,
-                    "next" => crate::media::TransportCmd::Next,
-                    "previous" => crate::media::TransportCmd::Previous,
-                    _ => return,
-                };
-                // Resolve against the active source's caps. We need a source
-                // to derive radio-pause=stop; reconstruct from stored caps only
-                // (a Radio caps pattern signals radio).
-                let synthetic_source = if !caps.pause && caps.stop {
-                    crate::media::AudioSource::Radio(String::new())
-                } else {
-                    crate::media::AudioSource::Spotify(String::new())
-                };
-                if let Some(call) = crate::media::resolve_transport(cmd_enum, caps, &synthetic_source) {
-                    let _ = cmd_tx.try_send(Cmd::CallMopidy {
-                        method: call.method.to_string(),
-                        params: call.params,
-                    });
-                    // Optimistic play-state toggle.
-                    if let Ok(mut ms) = media_ref.lock() {
-                        // toggle handled by event/snapshot; just refresh flag below
-                    }
-                }
-            });
-        });
-    }
-
-    // Slice 7 / D3: quick-controls overlay open/close + sliders.
-    {
-        let dc_ref = Arc::clone(&display_ctl);
-        let media_ref = Arc::clone(&media_state);
-        app_window.on_quick_controls_requested(move || {
-            protected_tick(|| {
-                if let Ok(mut dc) = dc_ref.lock() {
-                    dc.suspend_wake_timer();
-                }
-                if let Ok(mut ms) = media_ref.lock() {
-                    ms.overlay_visible = true;
-                    ms.overlay_idle_deadline =
-                        Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
-                }
-            });
-        });
-
-        let dc_ref = Arc::clone(&display_ctl);
-        let media_ref = Arc::clone(&media_state);
-        app_window.on_quick_dismiss_requested(move || {
-            protected_tick(|| {
-                if let Ok(mut dc) = dc_ref.lock() {
-                    dc.resume_wake_timer();
-                }
-                if let Ok(mut ms) = media_ref.lock() {
-                    ms.overlay_visible = false;
-                    ms.overlay_idle_deadline = None;
-                }
-            });
-        });
-
-        let cmd_tx = cmd_sender_for_weather.clone();
-        app_window.on_quick_volume_changed(move |vol| {
-            protected_tick(|| {
-                let _ = cmd_tx.try_send(Cmd::CallMopidy {
-                    method: "playback.set_volume".to_string(),
-                    params: serde_json::json!({ "volume": vol }),
-                });
-            });
-        });
-
-        let dc_ref = Arc::clone(&display_ctl);
-        app_window.on_quick_brightness_changed(move |b| {
-            protected_tick(|| {
-                if let Ok(mut dc) = dc_ref.lock() {
-                    dc.set_brightness_target(b as u8);
-                }
-            });
-        });
-    }
+    wire_ui_callbacks(
+        &app_window,
+        Arc::clone(&episode_ctl),
+        Arc::clone(&display_ctl),
+        Arc::clone(&theme_controller),
+        Arc::clone(&conn),
+        Arc::clone(&calendar_state),
+        Arc::clone(&calendar_cfg),
+        Arc::clone(&media_state),
+        cmd_sender_for_weather.clone(),
+        ui_web_sender.clone(),
+    );
 
     // Slice 6: push the initial calendar state to the UI (re-pair flag +
     // configured calendar count from the DB).
@@ -2869,21 +2341,28 @@ pub fn bootstrap(conn: SharedConnection) -> (JoinHandle<()>, AppWindow, AppTimer
         // next interval. Cardinal rule: a bug in one tick must not sink
         // the alarm guarantee.
         let result = panic::catch_unwind(AssertUnwindSafe(|| {
+            let fingerprint =
+                tls_cert_for_drain.as_ref().map(|c| c.fingerprint()).unwrap_or_default();
+            let ctx = DomainCtx {
+                episode_ctl: &*episode_ctl,
+                weather_store: &weather_store_for_drain,
+                conn: &conn_for_drain,
+                cmd_tx: &cmd_sender_for_drain,
+                calendar_state: &calendar_state_for_drain,
+                secrets: &secrets_for_drain,
+                secrets_path: &secrets_path_for_drain,
+                calendar_cfg: &calendar_cfg_for_drain,
+                media_state: &media_state_for_drain,
+                display: &display_for_drain,
+                web_sender: &ui_web_sender_for_drain,
+                web_port: web_port_for_drain,
+                fingerprint: &fingerprint,
+                ui_weak: &ui_weak_for_drain,
+            };
+
             // Drain reply channel (non-blocking).
             while let Ok(reply) = reply_rx.try_recv() {
-                dispatch_reply_to_domain(
-                    reply,
-                    &*episode_ctl,
-                    &weather_store_for_drain,
-                    &conn_for_drain,
-                    &cmd_sender_for_drain,
-                    &calendar_state_for_drain,
-                    &secrets_for_drain,
-                    &calendar_cfg_for_drain,
-                    &media_state_for_drain,
-                    &display_for_drain,
-                    &ui_weak_for_drain,
-                );
+                dispatch_reply_to_domain(reply, &ctx);
             }
 
             // Drain Mopidy event channel (non-blocking).
@@ -2893,19 +2372,7 @@ pub fn bootstrap(conn: SharedConnection) -> (JoinHandle<()>, AppWindow, AppTimer
 
             // Slice 8: drain web config commands (non-blocking).
             while let Ok(cmd) = web_cmd_rx.try_recv() {
-                dispatch_web_cmd(
-                    cmd,
-                    &conn_for_drain,
-                    &secrets_for_drain,
-                    &secrets_path_for_drain,
-                    tls_cert_for_drain.as_ref().map(|c| c.fingerprint()).unwrap_or_default(),
-                    web_port_for_drain,
-                    &ui_weak_for_drain,
-                    &ui_web_sender_for_drain,
-                    &cmd_sender_for_drain,
-                    &calendar_cfg_for_drain,
-                    &calendar_state_for_drain,
-                );
+                dispatch_web_cmd(cmd, &ctx);
             }
 
             // Task 7.2: reflect the episode FSM state into the UI. When the
@@ -3129,19 +2596,20 @@ pub fn bootstrap(conn: SharedConnection) -> (JoinHandle<()>, AppWindow, AppTimer
 ///
 /// Slice 5: weather fetch results are routed into the [`WeatherStore`] so
 /// the next clock-tick push reflects the fresh (or stale-but-present) data.
-fn dispatch_reply_to_domain(
-    reply: Reply,
-    episode_ctl: &std::sync::Mutex<EpisodeController<ChannelMopidyControl>>,
-    weather_store: &Arc<Mutex<WeatherStore>>,
-    conn: &SharedConnection,
-    cmd_tx: &mpsc::Sender<Cmd>,
-    calendar_state: &Arc<Mutex<CalendarState>>,
-    secrets: &Arc<Mutex<crate::secrets::Secrets>>,
-    calendar_cfg: &Arc<crate::config::CalendarConfig>,
-    media_state: &Arc<Mutex<MediaState>>,
-    display: &Arc<Mutex<DisplayController>>,
-    ui_weak: &slint::Weak<AppWindow>,
-) {
+fn dispatch_reply_to_domain(reply: Reply, ctx: &DomainCtx) {
+    let DomainCtx {
+        episode_ctl,
+        weather_store,
+        conn,
+        cmd_tx,
+        calendar_state,
+        secrets,
+        calendar_cfg,
+        media_state,
+        display,
+        ui_weak,
+        ..
+    } = *ctx;
     match reply {
         Reply::MopidyState(state) => {
             info!(reply = "MopidyState", state = %state, "dispatched reply to domain");
@@ -3504,20 +2972,22 @@ fn dispatch_reply_to_domain(
 /// `secrets.json` and update the Pi's pairing QR. Other variants are
 /// acknowledged with an unimplemented error so the oneshot channel does not
 /// hang.
-fn dispatch_web_cmd(
-    cmd: crate::web_config::WebCmd,
-    conn: &SharedConnection,
-    secrets: &Arc<Mutex<crate::secrets::Secrets>>,
-    secrets_path: &str,
-    fingerprint: String,
-    web_port: u16,
-    ui_weak: &slint::Weak<AppWindow>,
-    web_sender: &crate::web_config::WebCommandSender,
-    cmd_tx: &crate::channel::CmdSender,
-    calendar_cfg: &Arc<crate::config::CalendarConfig>,
-    calendar_state: &Arc<Mutex<CalendarState>>,
-) {
+fn dispatch_web_cmd(cmd: crate::web_config::WebCmd, ctx: &DomainCtx) {
     use crate::web_config::{WebCmd, WebReply};
+    let DomainCtx {
+        conn,
+        secrets,
+        secrets_path,
+        fingerprint,
+        web_port,
+        ui_weak,
+        web_sender,
+        cmd_tx,
+        calendar_cfg,
+        calendar_state,
+        ..
+    } = *ctx;
+    let fingerprint = fingerprint.to_string();
     let path = std::path::Path::new(secrets_path);
 
     match cmd {
@@ -4147,7 +3617,6 @@ mod tests {
             reply_tx,
             client,
             Arc::new(crate::config::WeatherConfig::default()),
-            Arc::new(crate::config::CalendarConfig::default()),
         );
         tokio::pin!(dispatcher_fut);
 
@@ -4174,41 +3643,6 @@ mod tests {
         assert_eq!(result, CmdLoopResult::ShutdownComplete);
     }
 
-    /// Scenario: WeatherStore handles successful updates and failures correctly
-    #[test]
-    fn weather_store_handles_updates_and_failures() {
-        let mut store = WeatherStore::new();
-        
-        // Initially no snapshot
-        assert!(store.get_snapshot().is_none());
-        
-        // Add a snapshot
-        let snapshot = WeatherSnapshot {
-            current_temp: 20.0,
-            today_high: 25.0,
-            today_low: 15.0,
-            tomorrow_high: 27.0,
-            tomorrow_low: 17.0,
-            wind_speed: 10.0,
-            wind_direction: 180,
-            humidity: 60.0,
-            shortwave_radiation: 500.0,
-            wmo_code: 0,
-            fetched_at: std::time::SystemTime::now(),
-        };
-        
-        store.update_snapshot(snapshot);
-        assert!(store.get_snapshot().is_some());
-        assert_eq!(store.get_snapshot().unwrap().current_temp, 20.0);
-        
-        // Handle a failure
-        store.handle_failure();
-        assert!(store.get_snapshot().is_some()); // Still has the old data
-        
-        // Check retry logic
-        assert!(!store.is_retry_due()); // Should not be due immediately
-    }
-
     /// Scenario: command_dispatcher processes CallMopidy and sends a reply.
     #[tokio::test]
     async fn command_dispatcher_handles_call_mopidy() {
@@ -4229,7 +3663,6 @@ mod tests {
             reply_tx,
             client,
             Arc::new(crate::config::WeatherConfig::default()),
-            Arc::new(crate::config::CalendarConfig::default()),
         );
         tokio::pin!(dispatcher_fut);
 
@@ -4301,18 +3734,17 @@ mod tests {
         let (test_reply_tx, _test_reply_rx) =
             tokio_mpsc::channel::<mopidy_client::transport::JsonRpcMessage>(16);
         let (web_sender, _web_cmd_rx) = crate::web_config::create_web_channels();
-        let _worker_handle = spawn_tokio_worker(
-            handles.tokio.cmd_receiver,
-            handles.tokio.reply_sender,
-            "ws://127.0.0.1:6680/mopidy/ws".to_string(),
-            test_event_tx,
-            test_reply_tx,
-            Arc::new(crate::config::WeatherConfig::default()),
-            Arc::new(crate::config::CalendarConfig::default()),
+        let _worker_handle = spawn_tokio_worker(WorkerConfig {
+            cmd_rx: handles.tokio.cmd_receiver,
+            reply_tx: handles.tokio.reply_sender,
+            mopidy_ws_url: "ws://127.0.0.1:6680/mopidy/ws".to_string(),
+            mopidy_event_tx: test_event_tx,
+            mopidy_reply_tx: test_reply_tx,
+            weather_cfg: Arc::new(crate::config::WeatherConfig::default()),
             web_sender,
-            "127.0.0.1:0".parse().unwrap(),
-            None,
-        );
+            axum_bind_addr: "127.0.0.1:0".parse().unwrap(),
+            tls_cert: None,
+        });
 
         // Give the worker thread a moment to start its recv loop.
         std::thread::sleep(Duration::from_millis(50));
@@ -4471,7 +3903,6 @@ mod tests {
             reply_tx,
             client,
             Arc::new(crate::config::WeatherConfig::default()),
-            Arc::new(crate::config::CalendarConfig::default()),
         );
         tokio::pin!(dispatcher_fut);
 
