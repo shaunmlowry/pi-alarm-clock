@@ -7,7 +7,7 @@
 use crate::database::ConfigStore;
 use crate::display::DisplayController;
 use crate::WeatherSnapshot;
-use chrono::{DateTime, Local, Timelike};
+use chrono::{DateTime, Local};
 use rusqlite::Connection;
 use std::sync::{Arc, Mutex};
 
@@ -197,18 +197,18 @@ pub struct ThemeController {
     shared: Arc<Mutex<Connection>>,
     active_theme: Theme,
     mode: Mode,
-    /// Reference to the DisplayController for Follow-Bedtime resolution (slice 4).
-    display: Option<Arc<Mutex<DisplayController>>>,
+    /// Sole authority for bedtime resolution (Follow-Bedtime mode).
+    display: Arc<Mutex<DisplayController>>,
 }
 
 impl ThemeController {
     /// Create a controller and immediately load any persisted selection.
-    pub fn new(shared: Arc<Mutex<Connection>>) -> Self {
+    pub fn new(shared: Arc<Mutex<Connection>>, display: Arc<Mutex<DisplayController>>) -> Self {
         let mut this = Self {
             shared,
             active_theme: liquid_glass_theme(),
             mode: Mode::default(),
-            display: None,
+            display,
         };
         this.load();
         this
@@ -259,12 +259,6 @@ impl ThemeController {
                 global.set_weather_icon_image(first_frame);
             }
         }
-    }
-
-    /// Attach a `DisplayController` for Follow-Bedtime resolution.
-    pub fn with_display(mut self, display: Arc<Mutex<DisplayController>>) -> Self {
-        self.display = Some(display);
-        self
     }
 
     /// Current theme name.
@@ -329,20 +323,11 @@ impl ThemeController {
         match self.mode {
             Mode::ManualLight => false,
             Mode::ManualDark => true,
-            Mode::FollowBedtime => {
-                // Use DisplayController for precise bedtime window resolution.
-                if let Some(ref dc) = self.display {
-                    if let Ok(d) = dc.lock() {
-                        d.is_bedtime(now)
-                    } else {
-                        let hour = now.hour();
-                        hour >= 22 || hour < 6
-                    }
-                } else {
-                    let hour = now.hour();
-                    hour >= 22 || hour < 6
-                }
-            }
+            Mode::FollowBedtime => self
+                .display
+                .lock()
+                .map(|d| d.is_bedtime(now))
+                .unwrap_or(false),
         }
     }
 
@@ -396,9 +381,13 @@ mod tests {
         Arc::new(Mutex::new(conn))
     }
 
+    fn display() -> Arc<Mutex<DisplayController>> {
+        Arc::new(Mutex::new(DisplayController::new()))
+    }
+
     #[test]
     fn follow_bedtime_selects_dark_at_2300() {
-        let mut ctl = ThemeController::new(in_memory());
+        let mut ctl = ThemeController::new(in_memory(), display());
         ctl.mode = Mode::FollowBedtime;
         let now = Local.with_ymd_and_hms(2026, 6, 1, 23, 0, 0).unwrap();
         assert!(ctl.is_dark(now));
@@ -406,7 +395,7 @@ mod tests {
 
     #[test]
     fn follow_bedtime_selects_dark_at_0300() {
-        let mut ctl = ThemeController::new(in_memory());
+        let mut ctl = ThemeController::new(in_memory(), display());
         ctl.mode = Mode::FollowBedtime;
         let now = Local.with_ymd_and_hms(2026, 6, 1, 3, 0, 0).unwrap();
         assert!(ctl.is_dark(now));
@@ -414,7 +403,7 @@ mod tests {
 
     #[test]
     fn follow_bedtime_selects_light_at_noon() {
-        let mut ctl = ThemeController::new(in_memory());
+        let mut ctl = ThemeController::new(in_memory(), display());
         ctl.mode = Mode::FollowBedtime;
         let now = Local.with_ymd_and_hms(2026, 6, 1, 12, 0, 0).unwrap();
         assert!(!ctl.is_dark(now));
@@ -422,7 +411,7 @@ mod tests {
 
     #[test]
     fn manual_light_overrides_bedtime() {
-        let mut ctl = ThemeController::new(in_memory());
+        let mut ctl = ThemeController::new(in_memory(), display());
         ctl.mode = Mode::ManualLight;
         let now = Local.with_ymd_and_hms(2026, 6, 1, 23, 0, 0).unwrap();
         assert!(!ctl.is_dark(now));
@@ -430,7 +419,7 @@ mod tests {
 
     #[test]
     fn manual_dark_overrides_daytime() {
-        let mut ctl = ThemeController::new(in_memory());
+        let mut ctl = ThemeController::new(in_memory(), display());
         ctl.mode = Mode::ManualDark;
         let now = Local.with_ymd_and_hms(2026, 6, 1, 12, 0, 0).unwrap();
         assert!(ctl.is_dark(now));
@@ -441,7 +430,7 @@ mod tests {
         let shared = in_memory();
 
         {
-            let mut ctl = ThemeController::new(Arc::clone(&shared));
+            let mut ctl = ThemeController::new(Arc::clone(&shared), display());
             assert_eq!(ctl.theme_name(), "Liquid Glass");
             assert_eq!(ctl.mode_name(), "Follow-Bedtime");
 
@@ -452,7 +441,7 @@ mod tests {
         }
 
         {
-            let ctl = ThemeController::new(Arc::clone(&shared));
+            let ctl = ThemeController::new(Arc::clone(&shared), display());
             assert_eq!(ctl.theme_name(), "Neuromorphic");
             assert_eq!(ctl.mode_name(), "Manual-Light");
         }
@@ -460,7 +449,7 @@ mod tests {
 
     #[test]
     fn cycle_theme_returns_to_liquid_glass() {
-        let mut ctl = ThemeController::new(in_memory());
+        let mut ctl = ThemeController::new(in_memory(), display());
         assert_eq!(ctl.theme_name(), "Liquid Glass");
         ctl.cycle_theme();
         assert_eq!(ctl.theme_name(), "Neuromorphic");
@@ -470,7 +459,7 @@ mod tests {
 
     #[test]
     fn mode_cycle_order() {
-        let mut ctl = ThemeController::new(in_memory());
+        let mut ctl = ThemeController::new(in_memory(), display());
         assert_eq!(ctl.mode, Mode::FollowBedtime);
         ctl.cycle_mode();
         assert_eq!(ctl.mode, Mode::ManualLight);

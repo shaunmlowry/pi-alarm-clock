@@ -2306,8 +2306,7 @@ pub fn bootstrap(conn: SharedConnection) -> (JoinHandle<()>, AppWindow, AppTimer
     // Slint `ThemeGlobal` singleton, and updated every second so the clock
     // and theme tokens stay in sync.
     let theme_controller = Arc::new(Mutex::new(
-        ThemeController::new(Arc::clone(&conn))
-            .with_display(Arc::clone(&display_ctl)),
+        ThemeController::new(Arc::clone(&conn), Arc::clone(&display_ctl)),
     ));
 
     // Push the initially loaded theme into Slint.
@@ -2343,6 +2342,19 @@ pub fn bootstrap(conn: SharedConnection) -> (JoinHandle<()>, AppWindow, AppTimer
                     if let Some(w) = weak.upgrade() {
                         ctl.push(&w);
                     }
+                }
+            });
+        });
+    }
+
+    // Slice 4: any touch on the panel surface runs wake-on-touch (and resets
+    // the 10 s idle timer while the display is on during bedtime).
+    {
+        let dc = Arc::clone(&display_ctl);
+        app_window.on_touched(move || {
+            protected_tick(|| {
+                if let Ok(mut dc) = dc.lock() {
+                    dc.on_touch();
                 }
             });
         });
@@ -2842,6 +2854,7 @@ pub fn bootstrap(conn: SharedConnection) -> (JoinHandle<()>, AppWindow, AppTimer
     let secrets_path_for_drain = cfg.calendar.secrets_path.clone();
     let calendar_cfg_for_drain = Arc::clone(&calendar_cfg);
     let media_state_for_drain = Arc::clone(&media_state);
+    let display_for_drain = Arc::clone(&display_ctl);
     let ui_weak_for_drain = app_window.as_weak();
     let tls_cert_for_drain = tls_cert.clone();
     let web_port_for_drain = web_port;
@@ -2868,6 +2881,7 @@ pub fn bootstrap(conn: SharedConnection) -> (JoinHandle<()>, AppWindow, AppTimer
                     &secrets_for_drain,
                     &calendar_cfg_for_drain,
                     &media_state_for_drain,
+                    &display_for_drain,
                     &ui_weak_for_drain,
                 );
             }
@@ -3125,6 +3139,7 @@ fn dispatch_reply_to_domain(
     secrets: &Arc<Mutex<crate::secrets::Secrets>>,
     calendar_cfg: &Arc<crate::config::CalendarConfig>,
     media_state: &Arc<Mutex<MediaState>>,
+    display: &Arc<Mutex<DisplayController>>,
     ui_weak: &slint::Weak<AppWindow>,
 ) {
     match reply {
@@ -3172,6 +3187,11 @@ fn dispatch_reply_to_domain(
             match result {
                 Ok(snapshot) => {
                     info!(temp = snapshot.current_temp, wmo = snapshot.wmo_code, "weather snapshot received — updating store");
+                    // Slice 4: feed the fresh shortwave radiation to the idle
+                    // dynamic-brightness curve.
+                    if let Ok(mut dc) = display.lock() {
+                        dc.set_shortwave_radiation(Some(snapshot.shortwave_radiation));
+                    }
                     if let Ok(mut ws) = weather_store.lock() {
                         ws.update_snapshot(snapshot);
                     }

@@ -10,7 +10,6 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
-use std::time::SystemTime;
 
 // ── Backlight sysfs discovery ─────────────────────────────────────────────────
 
@@ -77,6 +76,15 @@ impl BacklightHandle {
 
 // ── Bedtime configuration ────────────────────────────────────────────────────
 
+/// Parse a bedroom window from either an inline JSON object
+/// (`{"start":"22:00","end":"06:00"}`) or a legacy nested JSON *string*.
+fn parse_window(v: &serde_json::Value) -> Option<BedtimeWindow> {
+    if let Some(s) = v.as_str() {
+        return BedtimeWindow::from_json(s);
+    }
+    BedtimeWindow::from_json(&v.to_string())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BedtimeWindow {
     pub start: NaiveTime,
@@ -134,8 +142,8 @@ impl BedtimeConfig {
     /// Serialize to a JSON string for persistence in kv_config.
     pub fn to_json(&self) -> String {
         serde_json::json!({
-            "weekday": serde_json::from_str::<serde_json::Value>(&self.weekday.to_json()).unwrap_or_default(),
-            "weekend": serde_json::from_str::<serde_json::Value>(&self.weekend.to_json()).unwrap_or_default(),
+            "weekday": { "start": self.weekday.start.format("%H:%M").to_string(), "end": self.weekday.end.format("%H:%M").to_string() },
+            "weekend": { "start": self.weekend.start.format("%H:%M").to_string(), "end": self.weekend.end.format("%H:%M").to_string() },
         }).to_string()
     }
 
@@ -145,15 +153,10 @@ impl BedtimeConfig {
             None | Some("") => Self::default(),
             Some(s) => {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(s) {
-                    // weekday/weekend are stored as nested object JSON strings.
-                    let wd_val = v.get("weekday").and_then(|x| x.as_str());
-                    let we_val = v.get("weekend").and_then(|x| x.as_str());
-                    if let (Some(wd_str), Some(we_str)) = (wd_val, we_val) {
-                        let wd = BedtimeWindow::from_json(wd_str);
-                        let we = BedtimeWindow::from_json(we_str);
-                        if let (Some(wd), Some(we)) = (wd, we) {
-                            return Self { weekday: wd, weekend: we };
-                        }
+                    let wd = parse_window(&v["weekday"]);
+                    let we = parse_window(&v["weekend"]);
+                    if let (Some(wd), Some(we)) = (wd, we) {
+                        return Self { weekday: wd, weekend: we };
                     }
                 }
                 Self::default()
@@ -214,7 +217,7 @@ impl Default for VisualConfig { fn default() -> Self { VisualConfig::Off } }
 enum WakeState {
     Off,
     Wake { deadline: Instant, paused: bool },
-    EpisodeSuspended { grace_arm: bool },
+    EpisodeSuspended,
 }
 
 impl Default for WakeState { fn default() -> Self { WakeState::Off } }
@@ -225,7 +228,7 @@ impl Default for WakeState { fn default() -> Self { WakeState::Off } }
 enum StrobeState {
     Idle,
     Pending { fire_time: Instant, floor: u8, ceil: u8, period_ms: u64 },
-    Active { floor: u8, ceil: u8, period_ms: u64, force_full: bool, last_toggle: Instant, at_ceil: bool },
+    Active { floor: u8, ceil: u8, period_ms: u64, last_toggle: Instant, at_ceil: bool },
 }
 
 impl Default for StrobeState { fn default() -> Self { StrobeState::Idle } }
@@ -253,6 +256,17 @@ impl DynamicBrightness {
         self.target = target;
     }
 
+    /// Configured target level (percentage), used to report the brightness floor.
+    fn target(&self) -> u8 {
+        self.target.round().clamp(1.0, 100.0) as u8
+    }
+
+    /// Current interpolated level as a hardware-safe percentage in 1..=100.
+    /// Callers never see the raw float or the clamping.
+    fn level(&self) -> u8 {
+        self.current.round().clamp(1.0, 100.0) as u8
+    }
+
     fn tick(&mut self, now: Instant) -> f64 {
         let elapsed = now.duration_since(self.ramp_start);
         let progress = (elapsed.as_secs_f64() / self.ramp_duration.as_secs_f64()).min(1.0);
@@ -275,6 +289,16 @@ impl UserOverride {
     }
 
     fn is_expired(&self) -> bool { Instant::now() >= self.deadline }
+}
+
+// ──── Resolved display state (single hardware writer) ───────────────────────
+
+/// The outcome of the precedence resolver: what the hardware should be right
+/// now. Computed each tick; the *only* value ever written to sysfs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Display {
+    Off,
+    Lit(u8),
 }
 
 // ──── DisplayController ─────────────────────────────────────────────────────
@@ -322,7 +346,7 @@ impl DisplayController {
 
     pub fn set_bedtime_config(&mut self, config: BedtimeConfig) { self.bedtime = config; }
 
-    pub fn brightness_floor(&self) -> u8 { self.dynamic.target as u8 }
+    pub fn brightness_floor(&self) -> u8 { self.dynamic.target() }
 
     pub fn set_brightness_target(&mut self, target: u8) {
         self.dynamic.set_target(target.min(100) as f64);
@@ -335,15 +359,16 @@ impl DisplayController {
     pub fn on_touch(&mut self) {
         match &mut self.wake {
             WakeState::Off => {
-                self.power_on();
                 self.wake = WakeState::Wake { deadline: Instant::now() + Duration::from_secs(10), paused: false };
                 info!("display: wake-on-touch");
             }
             WakeState::Wake { deadline, paused: false } => {
                 *deadline = Instant::now() + Duration::from_secs(10);
             }
-            WakeState::Wake { paused: true, .. } | WakeState::EpisodeSuspended { .. } => {}
+            WakeState::Wake { paused: true, .. } | WakeState::EpisodeSuspended => {}
         }
+        // Apply immediately so the wake is responsive within the 5 s tick.
+        self.refresh();
     }
 
     pub fn suspend_wake_timer(&mut self) {
@@ -377,19 +402,18 @@ impl DisplayController {
 
     pub fn force_full(&mut self) {
         self.strobe = StrobeState::Active {
-            floor: 0, ceil: 100, period_ms: 1000, force_full: true,
+            floor: 0, ceil: 100, period_ms: 1000,
             last_toggle: Instant::now(), at_ceil: true,
         };
-        self.write_hardware(100, true);
         info!("display: forced full-brightness strobe");
+        self.refresh();
     }
 
     pub fn set_episode_active(&mut self, active: bool) {
         let was = self.episode_active;
         self.episode_active = active;
         if active && !was {
-            self.wake = WakeState::EpisodeSuspended { grace_arm: false };
-            self.power_on();
+            self.wake = WakeState::EpisodeSuspended;
             info!("display: episode active — bedtime suspended");
         } else if !active && was {
             self.cancel_strobe();
@@ -400,6 +424,7 @@ impl DisplayController {
                 self.wake = WakeState::Off;
             }
         }
+        self.refresh();
     }
 
     pub fn set_user_override(&mut self, brightness: u8) {
@@ -407,7 +432,10 @@ impl DisplayController {
         info!("display: user override set to {}% for 30 min", brightness);
     }
 
-    pub fn clear_user_override(&mut self) { self.user_override = None; }
+    pub fn clear_user_override(&mut self) {
+        self.user_override = None;
+        self.refresh();
+    }
 
     /// Set the shortwave radiation value from weather data
     pub fn set_shortwave_radiation(&mut self, radiation: Option<f64>) {
@@ -418,7 +446,7 @@ impl DisplayController {
     fn calculate_radiation_brightness(&self) -> Option<u8> {
         self.shortwave_radiation.map(|sw| {
             // Perceptual curve: gamma ~0.5 with 10% floor
-            let normalized = (sw / 1000.0).min(1.0).max(0.0); // Normalize to 0-1, assume max 1000 W/m²
+            let normalized = (sw / 1000.0).clamp(0.0, 1.0); // Normalize to 0-1, assume max 1000 W/m²
             let gamma_corrected = normalized.sqrt(); // Gamma ~0.5
             let brightness = gamma_corrected * 90.0 + 10.0; // Scale to 10-100%
             brightness.round() as u8
@@ -427,86 +455,99 @@ impl DisplayController {
 
     pub fn tick(&mut self) {
         let now = Instant::now();
-        let local_now = Local::now();
 
-        // 1. Advance strobe Pending -> Active after 10 s
+        self.advance_strobe(now);
+        self.expire_wake(now);
+        self.expire_override();
+        self.dynamic.tick(now);
+
+        self.refresh();
+    }
+
+    /// Advance the strobe state machine (Pending → Active, then toggle). Purely
+    /// a state transition; the resolved brightness is written by `apply`.
+    fn advance_strobe(&mut self, now: Instant) {
         if let StrobeState::Pending { fire_time, floor, ceil, period_ms } = self.strobe.clone() {
             if now.duration_since(fire_time) >= Duration::from_secs(10) {
                 self.strobe = StrobeState::Active {
-                    floor, ceil, period_ms, force_full: false,
+                    floor, ceil, period_ms,
                     last_toggle: now, at_ceil: true,
                 };
-                self.write_brightness(ceil);
                 info!("display: strobe active (ceil={})", ceil);
+                return;
             }
         }
-
-        // 2. Strobe toggling (brightness-only, never bl_power)
-        let strobe_brightness = match &mut self.strobe {
-            StrobeState::Active { floor, ceil, period_ms, last_toggle, at_ceil, .. } => {
-                let half_period = Duration::from_millis(*period_ms / 2);
-                if now.duration_since(*last_toggle) >= half_period {
-                    *last_toggle = now;
-                    *at_ceil = !*at_ceil;
-                    Some(if *at_ceil { *ceil } else { *floor })
-                } else { None }
+        if let StrobeState::Active { period_ms, last_toggle, at_ceil, .. } = &mut self.strobe {
+            let half_period = Duration::from_millis(*period_ms / 2);
+            if now.duration_since(*last_toggle) >= half_period {
+                *last_toggle = now;
+                *at_ceil = !*at_ceil;
             }
-            _ => None,
-        };
-        if let Some(b) = strobe_brightness {
-            self.write_brightness(b);
         }
+    }
 
-        // 3. Wake timer expiry
+    /// Expire the wake-on-touch timer. State-only: the resolver decides whether
+    /// that means powering off or staying in bedtime-off.
+    fn expire_wake(&mut self, now: Instant) {
         if let WakeState::Wake { deadline, paused } = &self.wake {
             if !paused && now >= *deadline && !self.episode_active {
-                self.power_off();
                 self.wake = WakeState::Off;
                 info!("display: wake timer expired");
             }
         }
+    }
 
-        // 4. User override expiry
-        if let Some(ref uo) = self.user_override {
-            if uo.is_expired() {
-                self.user_override = None;
-                info!("display: user override expired");
-            }
+    fn expire_override(&mut self) {
+        if self.user_override.as_ref().is_some_and(UserOverride::is_expired) {
+            self.user_override = None;
+            info!("display: user override expired");
         }
+    }
 
-        // 5. Dynamic brightness interpolation
-        self.dynamic.tick(now);
-
-        // 6. Precedence resolution: Strobe > BedtimeOff > Override > Radiation-based > Dynamic
-        let strobe_active = matches!(self.strobe, StrobeState::Active { .. });
-        let bedtime_active = self.is_bedtime(local_now) && !self.episode_active;
-
-        if strobe_active {
-            // Strobe wins — already handled above, no further hardware writes needed
-        } else if bedtime_active {
-            // Bedtime off — but wake timer may keep it on
-            if !matches!(self.wake, WakeState::Wake { .. }) && !self.episode_active {
-                self.power_off();
-            }
-        } else if let Some(b) = self.user_override.as_ref().map(|uo| uo.brightness) {
-            // User override: doesn't defeat bedtime (already handled above)
-            self.write_hardware(b, true);
-            self.current_brightness = b;
-        } else if let Some(radiation_brightness) = self.calculate_radiation_brightness() {
-            // Radiation-based brightness when weather data is available
-            self.write_hardware(radiation_brightness, true);
-            self.current_brightness = radiation_brightness;
-        } else {
-            // Dynamic brightness (default fallback)
-            let dyn_val = self.dynamic.tick(now).round() as u8;
-            self.write_hardware(dyn_val, true);
-            self.current_brightness = dyn_val;
+    /// Resolve the effective display state from the precedence stack:
+    /// `Strobe > BedtimeOff > Override > Radiation > Dynamic`.
+    fn resolve(&self, wall: DateTime<Local>) -> Display {
+        if let StrobeState::Active { ceil, floor, at_ceil, .. } = &self.strobe {
+            return Display::Lit(if *at_ceil { *ceil } else { *floor });
         }
+        let bedtime = self.is_bedtime(wall) && !self.episode_active;
+        if bedtime && !self.wake_grants_power() {
+            return Display::Off;
+        }
+        if let Some(uo) = &self.user_override {
+            return Display::Lit(uo.brightness);
+        }
+        if let Some(b) = self.calculate_radiation_brightness() {
+            return Display::Lit(b);
+        }
+        Display::Lit(self.dynamic.level())
+    }
+
+    fn wake_grants_power(&self) -> bool {
+        matches!(self.wake, WakeState::Wake { .. })
+    }
+
+    /// Single hardware writer: resolve the current state and apply it.
+    fn refresh(&mut self) {
+        self.apply(self.resolve(Local::now()));
     }
 
     // ── Hardware access ──────────────────────────────────────────────
 
+    /// The single sysfs writer: applies a resolved [`Display`] state. All
+    /// public entry points funnel here via [`Self::refresh`].
+    fn apply(&mut self, state: Display) {
+        match state {
+            Display::Off => self.power_off(),
+            Display::Lit(pct) => {
+                self.power_on();
+                self.write_brightness(pct);
+            }
+        }
+    }
+
     fn power_on(&mut self) {
+        if self.display_on { return; }
         self.display_on = true;
         if let Some(ref bh) = self.backlight {
             bh.set_bl_power(true);
@@ -514,6 +555,7 @@ impl DisplayController {
     }
 
     fn power_off(&mut self) {
+        if !self.display_on { return; }
         self.display_on = false;
         if let Some(ref bh) = self.backlight {
             bh.set_bl_power(false);
@@ -521,20 +563,12 @@ impl DisplayController {
     }
 
     fn write_brightness(&mut self, pct: u8) {
+        if pct == self.current_brightness { return; }
         self.current_brightness = pct;
         if let Some(ref bh) = self.backlight {
             let raw = (pct as f64 / 100.0 * bh.max_brightness as f64) as u32;
             bh.set_brightness(raw);
         }
-    }
-
-    fn write_hardware(&mut self, pct: u8, on: bool) {
-        if on {
-            self.power_on();
-        } else {
-            self.power_off();
-        }
-        self.write_brightness(pct);
     }
 }
 
@@ -550,10 +584,6 @@ impl Default for DisplayController {
 mod tests {
     use super::*;
     use chrono::TimeZone;
-
-    fn dt(h: u32, m: u32) -> DateTime<Local> {
-        Local.with_ymd_and_hms(2026, 6, 1, h, m, 0).unwrap()
-    }
 
     fn dt_wd(year: i32, month: u32, day: u32, h: u32, m: u32) -> DateTime<Local> {
         Local.with_ymd_and_hms(year, month, day, h, m, 0).unwrap()
@@ -605,37 +635,65 @@ mod tests {
 
     // ── Precedence tests (task 1.7) ─────────────────────────────────────
 
+    /// Bedtime window covering every possible wall-clock time.
+    fn all_day() -> BedtimeConfig {
+        BedtimeConfig {
+            weekday: BedtimeWindow { start: NaiveTime::from_hms_opt(0, 0, 0).unwrap(), end: NaiveTime::from_hms_opt(23, 59, 59).unwrap() },
+            weekend: BedtimeWindow { start: NaiveTime::from_hms_opt(0, 0, 0).unwrap(), end: NaiveTime::from_hms_opt(23, 59, 59).unwrap() },
+        }
+    }
+
     #[test]
     fn strobe_masks_bedtime_off() {
         let mut dc = DisplayController::new();
+        dc.bedtime = all_day();
         dc.set_episode_active(true); // suspend bedtime
         let config = VisualConfig::On { brightness: 80, pulse_period_ms: 1000, color: "white".into() };
         dc.arm_strobe(&config, false);
-        // After 10 s the strobe should become active
-        std::thread::sleep(Duration::from_millis(100));
-        dc.tick();
-        // Force time advancement
-        let strobe_is_active = matches!(dc.strobe, StrobeState::Pending { .. });
-        // Strobe is pending or active; bedtime is suspended by episode_active
-        assert!(dc.episode_active, "episode should be active");
+        // Force the strobe straight to Active.
+        dc.strobe = StrobeState::Active {
+            floor: 0, ceil: 80, period_ms: 1000,
+            last_toggle: Instant::now(), at_ceil: true,
+        };
+        assert_eq!(dc.resolve(Local::now()), Display::Lit(80), "strobe outranks bedtime");
     }
 
     #[test]
     fn override_does_not_defeat_bedtime() {
         let mut dc = DisplayController::new();
-        // Set bedtime to cover now
-        dc.bedtime = BedtimeConfig {
-            weekday: BedtimeWindow { start: NaiveTime::from_hms_opt(0, 0, 0).unwrap(), end: NaiveTime::from_hms_opt(23, 59, 0).unwrap() },
-            weekend: BedtimeWindow { start: NaiveTime::from_hms_opt(0, 0, 0).unwrap(), end: NaiveTime::from_hms_opt(23, 59, 0).unwrap() },
-        };
+        dc.bedtime = all_day();
         dc.set_user_override(80);
-        // Since bedtime is active and no episode, override should not power on
-        // the display (power remains off). Our write_hardware for bedtime off
-        // would set display_on = false.
+        assert_eq!(dc.resolve(Local::now()), Display::Off, "bedtime-off outranks override");
+    }
+
+    #[test]
+    fn wake_grants_power_during_bedtime() {
+        let mut dc = DisplayController::new();
+        dc.bedtime = all_day();
+        dc.on_touch();
+        let resolved = dc.resolve(Local::now());
+        assert!(matches!(resolved, Display::Lit(_)), "wake-on-touch keeps the display lit during bedtime");
+    }
+
+    #[test]
+    fn wake_expiry_returns_to_bedtime_off() {
+        let mut dc = DisplayController::new();
+        dc.bedtime = all_day();
+        dc.on_touch();
+        // Force the wake deadline into the past and let tick expire it.
+        dc.wake = WakeState::Wake { deadline: Instant::now() - Duration::from_secs(1), paused: false };
         dc.tick();
-        // Bedtime is active and no episode active, so display should be off
-        // (or the wake timer not interfering).
-        assert!(!dc.episode_active, "no episode active");
+        assert!(matches!(dc.wake, WakeState::Off), "wake should expire");
+        assert_eq!(dc.resolve(Local::now()), Display::Off, "expired wake returns to bedtime-off");
+    }
+
+    #[test]
+    fn wake_suspended_during_episode_does_not_power_on() {
+        let mut dc = DisplayController::new();
+        dc.bedtime = all_day();
+        dc.set_episode_active(true);
+        dc.on_touch(); // ignored while episode-suspended
+        assert!(matches!(dc.wake, WakeState::EpisodeSuspended { .. }));
     }
 
     #[test]
@@ -654,6 +712,33 @@ mod tests {
     }
 
     // ── VisualConfig round-trip tests ───────────────────────────────────
+
+    #[test]
+    fn bedtime_config_round_trips() {
+        let cfg = BedtimeConfig {
+            weekday: BedtimeWindow { start: NaiveTime::from_hms_opt(21, 30, 0).unwrap(), end: NaiveTime::from_hms_opt(6, 15, 0).unwrap() },
+            weekend: BedtimeWindow { start: NaiveTime::from_hms_opt(23, 0, 0).unwrap(), end: NaiveTime::from_hms_opt(8, 0, 0).unwrap() },
+        };
+        assert_eq!(BedtimeConfig::from_json(Some(&cfg.to_json())), cfg);
+    }
+
+    #[test]
+    fn bedtime_config_reads_inline_object_shape() {
+        // Exactly what `to_json` writes and what the live DB holds.
+        let json = r#"{"weekday":{"end":"06:00","start":"22:00"},"weekend":{"end":"08:00","start":"22:00"}}"#;
+        let cfg = BedtimeConfig::from_json(Some(json));
+        assert_eq!(cfg.weekday.start, NaiveTime::from_hms_opt(22, 0, 0).unwrap());
+        assert_eq!(cfg.weekend.end, NaiveTime::from_hms_opt(8, 0, 0).unwrap());
+    }
+
+    #[test]
+    fn bedtime_config_reads_legacy_string_shape() {
+        // Legacy: weekday/weekend stored as nested JSON strings.
+        let json = r#"{"weekday":"{\"start\":\"21:00\",\"end\":\"05:00\"}","weekend":"{\"start\":\"23:30\",\"end\":\"09:00\"}"}"#;
+        let cfg = BedtimeConfig::from_json(Some(json));
+        assert_eq!(cfg.weekday.start, NaiveTime::from_hms_opt(21, 0, 0).unwrap());
+        assert_eq!(cfg.weekend.start, NaiveTime::from_hms_opt(23, 30, 0).unwrap());
+    }
 
     #[test]
     fn visual_config_off_round_trips() {
@@ -693,6 +778,17 @@ mod tests {
         let later = Instant::now() + Duration::from_secs(180);
         let val = db.tick(later);
         assert!((val - 100.0).abs() < 1.0, "expected ~100 after ramp completes, got {val}");
+    }
+
+    #[test]
+    fn interpolator_level_is_clamped_and_never_zero() {
+        let mut db = DynamicBrightness::new(0.4);
+        // A sub-1.0 current (e.g. mid-ramp from off) never truncates to 0.
+        assert_eq!(db.level(), 1, "level must clamp to at least 1%");
+        db.set_target(150.0);
+        let later = Instant::now() + Duration::from_secs(300);
+        db.tick(later);
+        assert_eq!(db.level(), 100, "level never exceeds 100%");
     }
 
     // ── Wake timer tests ───────────────────────────────────────────────

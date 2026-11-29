@@ -608,11 +608,18 @@ component PanelContainer {
     callback favorite-tapped(int);
     callback episode-tapped(string);
     callback transport-tapped(string);
+    callback touched();
 
     _ta := TouchArea {
         width: parent.width;
         height: parent.height;
         enabled: swipe-enabled;
+
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down) {
+                root.touched();
+            }
+        }
 
         moved => {
             if !_ta.pressed { return; }
@@ -695,6 +702,7 @@ export component AppWindow inherits Window {
     callback quick-volume-changed(int);
     callback quick-brightness-changed(int);
     callback quick-dismiss-requested();
+    callback touched();
 
     panel := PanelContainer {
         width: parent.width;
@@ -702,6 +710,7 @@ export component AppWindow inherits Window {
         visible: !root.episode-firing;
         swipe-enabled: !root.episode-firing;
         max-panels: 5;
+        touched => { root.touched(); }
         theme-tapped => { root.theme-tapped(); }
         mode-tapped => { root.mode-tapped(); }
         pair-calendars-tapped => { root.pair-calendars-tapped(); }
