@@ -115,7 +115,8 @@ impl WeatherStore {
         self.retry_state.failure_count += 1;
         // Exponential backoff: 1min, 2min, 4min, 8min, max 16min
         let delay_secs = std::cmp::min(60 * (1 << (self.retry_state.failure_count - 1)), 60 * 16);
-        self.retry_state.next_retry = Some(std::time::Instant::now() + std::time::Duration::from_secs(delay_secs));
+        self.retry_state.next_retry =
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(delay_secs));
         self.fetch_in_flight = false;
         self.geocode_in_flight = false;
     }
@@ -298,8 +299,8 @@ pub fn maybe_dispatch_weather(
 
             match cmd_tx.try_send(Cmd::FetchWeather { lat, lon }) {
                 Ok(()) => info!(
-                    reason = reason, lat, lon,
-                    "weather: dispatched FetchWeather command"
+                    reason = reason,
+                    lat, lon, "weather: dispatched FetchWeather command"
                 ),
                 Err(e) => {
                     warn!(
@@ -377,22 +378,58 @@ pub async fn fetch_weather_data(
 
     // Parse current weather data
     let current = json.get("current").ok_or("Missing current data")?;
-    let current_temp = current.get("temperature_2m").and_then(|v| v.as_f64()).unwrap_or(0.0);
-    let wind_speed = current.get("wind_speed_10m").and_then(|v| v.as_f64()).unwrap_or(0.0);
-    let wind_direction = current.get("wind_direction_10m").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-    let humidity = current.get("relative_humidity_2m").and_then(|v| v.as_f64()).unwrap_or(0.0);
-    let shortwave_radiation = current.get("shortwave_radiation").and_then(|v| v.as_f64()).unwrap_or(0.0);
-    let wmo_code = current.get("weather_code").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+    let current_temp = current
+        .get("temperature_2m")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let wind_speed = current
+        .get("wind_speed_10m")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let wind_direction = current
+        .get("wind_direction_10m")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0) as i32;
+    let humidity = current
+        .get("relative_humidity_2m")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let shortwave_radiation = current
+        .get("shortwave_radiation")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let wmo_code = current
+        .get("weather_code")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0) as i32;
 
     // Parse daily forecast data
     let daily = json.get("daily").ok_or("Missing daily data")?;
-    let temperatures_max = daily.get("temperature_2m_max").and_then(|v| v.as_array()).ok_or("Missing temperature_2m_max")?;
-    let temperatures_min = daily.get("temperature_2m_min").and_then(|v| v.as_array()).ok_or("Missing temperature_2m_min")?;
+    let temperatures_max = daily
+        .get("temperature_2m_max")
+        .and_then(|v| v.as_array())
+        .ok_or("Missing temperature_2m_max")?;
+    let temperatures_min = daily
+        .get("temperature_2m_min")
+        .and_then(|v| v.as_array())
+        .ok_or("Missing temperature_2m_min")?;
 
-    let today_high = temperatures_max.first().and_then(|v| v.as_f64()).unwrap_or(0.0);
-    let today_low = temperatures_min.first().and_then(|v| v.as_f64()).unwrap_or(0.0);
-    let tomorrow_high = temperatures_max.get(1).and_then(|v| v.as_f64()).unwrap_or(0.0);
-    let tomorrow_low = temperatures_min.get(1).and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let today_high = temperatures_max
+        .first()
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let today_low = temperatures_min
+        .first()
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let tomorrow_high = temperatures_max
+        .get(1)
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let tomorrow_low = temperatures_min
+        .get(1)
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
 
     Ok(WeatherSnapshot {
         current_temp,
@@ -450,9 +487,8 @@ pub async fn fetch_weather_data_pirateweather(
         .build()?;
 
     // DarkSky-style endpoint: {base}/{key}/{lat},{lon}?units=ca&exclude=...
-    let url = format!(
-        "{base_url}/{api_key}/{lat},{lon}?units=ca&exclude=minutely,hourly,alerts,flags"
-    );
+    let url =
+        format!("{base_url}/{api_key}/{lat},{lon}?units=ca&exclude=minutely,hourly,alerts,flags");
 
     let response = client.get(&url).send().await?;
     let json: JsonValue = response.json().await?;
@@ -550,13 +586,7 @@ pub async fn fetch_weather_with_fallback(
                     error = %primary_err,
                     "primary weather fetch (Open-Meteo) failed; trying PirateWeather fallback"
                 );
-                match fetch_weather_data_pirateweather(
-                    lat,
-                    lon,
-                    &cfg.pirateweather_url,
-                    key,
-                )
-                .await
+                match fetch_weather_data_pirateweather(lat, lon, &cfg.pirateweather_url, key).await
                 {
                     Ok(snapshot) => {
                         info!(
@@ -582,7 +612,9 @@ pub async fn fetch_weather_with_fallback(
 }
 
 /// Fetch geocoding data from Open-Meteo Geocoding API
-pub async fn fetch_geocoding_data(city: &str) -> Result<(f64, f64, String), Box<dyn std::error::Error + Send + Sync>> {
+pub async fn fetch_geocoding_data(
+    city: &str,
+) -> Result<(f64, f64, String), Box<dyn std::error::Error + Send + Sync>> {
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
         .connect_timeout(std::time::Duration::from_secs(8))
@@ -598,12 +630,25 @@ pub async fn fetch_geocoding_data(city: &str) -> Result<(f64, f64, String), Box<
     let json: JsonValue = response.json().await?;
 
     // Parse geocoding results
-    let results = json.get("results").and_then(|v| v.as_array()).ok_or("Missing results")?;
+    let results = json
+        .get("results")
+        .and_then(|v| v.as_array())
+        .ok_or("Missing results")?;
     let first_result = results.first().ok_or("No geocoding results found")?;
 
-    let lat = first_result.get("latitude").and_then(|v| v.as_f64()).ok_or("Missing latitude")?;
-    let lon = first_result.get("longitude").and_then(|v| v.as_f64()).ok_or("Missing longitude")?;
-    let name = first_result.get("name").and_then(|v| v.as_str()).ok_or("Missing name")?.to_string();
+    let lat = first_result
+        .get("latitude")
+        .and_then(|v| v.as_f64())
+        .ok_or("Missing latitude")?;
+    let lon = first_result
+        .get("longitude")
+        .and_then(|v| v.as_f64())
+        .ok_or("Missing longitude")?;
+    let name = first_result
+        .get("name")
+        .and_then(|v| v.as_str())
+        .ok_or("Missing name")?
+        .to_string();
 
     Ok((lat, lon, name))
 }

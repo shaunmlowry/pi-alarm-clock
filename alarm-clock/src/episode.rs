@@ -35,8 +35,8 @@
 
 use std::time::{Duration, Instant};
 
-use tracing::{error, info, info_span};
 use tracing::span::EnteredSpan;
+use tracing::{error, info, info_span};
 
 use crate::alarm_store::EscalationStep;
 use crate::scheduler::AlarmId;
@@ -120,7 +120,9 @@ pub trait MopidyControl {
 
     /// Capture the current display brightness level (percentage 0..100).
     /// Called at fire time to extend the snapshot. Default: 100 (full).
-    fn capture_brightness(&self) -> u8 { 100 }
+    fn capture_brightness(&self) -> u8 {
+        100
+    }
 
     /// Restore the display brightness level on dismiss / shutdown.
     /// Default: no-op.
@@ -177,7 +179,7 @@ impl EpisodePlan {
         if let Some(beep_path) = bundled_beep_path {
             fallback_chain.push(beep_path);
         }
-        
+
         Self {
             source_uri,
             fallback_chain,
@@ -358,14 +360,18 @@ impl<C: MopidyControl> EpisodeController<C> {
     /// snooze is available, `None` otherwise.
     pub fn snooze_available(&self) -> Option<(u32, u32)> {
         match &self.state {
-            EpisodeState::Escalating { snooze_count, plan, .. } => {
+            EpisodeState::Escalating {
+                snooze_count, plan, ..
+            } => {
                 if *snooze_count <= plan.max_snoozes {
                     Some((*snooze_count, plan.max_snoozes))
                 } else {
                     None
                 }
             }
-            EpisodeState::Snoozing { snooze_count, plan, .. } => {
+            EpisodeState::Snoozing {
+                snooze_count, plan, ..
+            } => {
                 if *snooze_count <= plan.max_snoozes {
                     Some((*snooze_count, plan.max_snoozes))
                 } else {
@@ -427,8 +433,12 @@ impl<C: MopidyControl> EpisodeController<C> {
     /// exits when restore completes (the guard is dropped at function end).
     pub fn dismiss(&mut self) {
         let (snapshot, _span) = match std::mem::replace(&mut self.state, EpisodeState::Dismissed) {
-            EpisodeState::Escalating { snapshot, _span, .. } => (snapshot, _span),
-            EpisodeState::Snoozing { snapshot, _span, .. } => (snapshot, _span),
+            EpisodeState::Escalating {
+                snapshot, _span, ..
+            } => (snapshot, _span),
+            EpisodeState::Snoozing {
+                snapshot, _span, ..
+            } => (snapshot, _span),
             other => {
                 self.state = other;
                 info!("dismiss() called while not active — no-op");
@@ -526,9 +536,15 @@ impl<C: MopidyControl> EpisodeController<C> {
     pub fn snooze(&mut self, duration: Duration) {
         // First check if we can snooze without changing state
         let _max_snoozes = match &self.state {
-            EpisodeState::Escalating { plan, snooze_count, .. } => {
+            EpisodeState::Escalating {
+                plan, snooze_count, ..
+            } => {
                 if (snooze_count + 1) > plan.max_snoozes {
-                    info!(snooze_count, max_snoozes = plan.max_snoozes, "snooze refused — cap would be exceeded");
+                    info!(
+                        snooze_count,
+                        max_snoozes = plan.max_snoozes,
+                        "snooze refused — cap would be exceeded"
+                    );
                     return;
                 }
                 plan.max_snoozes
@@ -540,31 +556,29 @@ impl<C: MopidyControl> EpisodeController<C> {
         };
 
         // Now we know we can snooze, proceed with the transition
-        let (
-            alarm_id,
-            snapshot,
-            step_index,
-            snooze_count,
-            plan,
-            _span,
-        ) = match std::mem::replace(&mut self.state, EpisodeState::Idle) {
-            EpisodeState::Escalating {
-                alarm_id,
-                snapshot,
-                step_index,
-                snooze_count,
-                plan,
-                _span,
-                ..
-            } => (alarm_id, snapshot, step_index, snooze_count, plan, _span),
-            other => {
-                self.state = other;
-                info!("snooze() called while not Escalating — no-op");
-                return;
-            }
-        };
+        let (alarm_id, snapshot, step_index, snooze_count, plan, _span) =
+            match std::mem::replace(&mut self.state, EpisodeState::Idle) {
+                EpisodeState::Escalating {
+                    alarm_id,
+                    snapshot,
+                    step_index,
+                    snooze_count,
+                    plan,
+                    _span,
+                    ..
+                } => (alarm_id, snapshot, step_index, snooze_count, plan, _span),
+                other => {
+                    self.state = other;
+                    info!("snooze() called while not Escalating — no-op");
+                    return;
+                }
+            };
 
-        info!(step_index, snooze_secs = duration.as_secs(), "snoozing episode — restoring user media");
+        info!(
+            step_index,
+            snooze_secs = duration.as_secs(),
+            "snoozing episode — restoring user media"
+        );
         // Restore user media (resume snapshot playback) but keep the episode
         // active (do NOT drop the span/snapshot).
         self.control.tracklist_set_repeat(snapshot.repeat);
@@ -628,7 +642,10 @@ impl<C: MopidyControl> EpisodeController<C> {
                 }
             };
 
-        info!(step_index, "snooze elapsed — re-firing episode, resuming escalation from preserved step");
+        info!(
+            step_index,
+            "snooze elapsed — re-firing episode, resuming escalation from preserved step"
+        );
         // Replay the alarm source.
         self.control.tracklist_add(&plan.source_uri);
         self.control.playback_play();
@@ -672,22 +689,19 @@ impl<C: MopidyControl> EpisodeController<C> {
             if error == "NotConnected" {
                 info!(
                     command,
-                    error,
-                    "mopidy not connected — playback best-effort, episode remains active",
+                    error, "mopidy not connected — playback best-effort, episode remains active",
                 );
                 return;
             }
             info!(
                 command,
-                error,
-                "correcting FSM state: dismissing-and-restoring after command failure",
+                error, "correcting FSM state: dismissing-and-restoring after command failure",
             );
             self.dismiss();
         } else {
             info!(
                 command,
-                error,
-                "command failure reported while not active — no correction needed",
+                error, "command failure reported while not active — no correction needed",
             );
         }
     }
@@ -703,7 +717,11 @@ impl<C: MopidyControl> EpisodeController<C> {
         // Decide with a shared borrow, then act without holding it across
         // `self.dismiss()` (which moves the state out).
         enum Decision {
-            Advance { next: usize, uri: String, volume: u8 },
+            Advance {
+                next: usize,
+                uri: String,
+                volume: u8,
+            },
             Exhausted,
         }
         let decision = match &self.state {
@@ -738,9 +756,7 @@ impl<C: MopidyControl> EpisodeController<C> {
         match decision {
             Decision::Advance { next, uri, volume } => {
                 if let EpisodeState::Escalating {
-                    source_start,
-                    plan,
-                    ..
+                    source_start, plan, ..
                 } = &mut self.state
                 {
                     *source_start = now;
@@ -841,15 +857,27 @@ mod tests {
             let mut q = self.snapshots.lock().unwrap();
             q.pop_front().unwrap_or_default()
         }
-        fn tracklist_add(&self, uri: &str) { self.record(format!("add({})", uri)); }
-        fn playback_play(&self) { self.record("play".into()); }
-        fn playback_stop(&self) { self.record("stop".into()); }
+        fn tracklist_add(&self, uri: &str) {
+            self.record(format!("add({})", uri));
+        }
+        fn playback_play(&self) {
+            self.record("play".into());
+        }
+        fn playback_stop(&self) {
+            self.record("stop".into());
+        }
         fn playback_seek(&self, position_ms: u32) {
             self.record(format!("seek({})", position_ms));
         }
-        fn tracklist_set_repeat(&self, on: bool) { self.record(format!("set_repeat({})", on)); }
-        fn tracklist_set_shuffle(&self, on: bool) { self.record(format!("set_shuffle({})", on)); }
-        fn playback_set_volume(&self, volume: u8) { self.record(format!("set_volume({})", volume)); }
+        fn tracklist_set_repeat(&self, on: bool) {
+            self.record(format!("set_repeat({})", on));
+        }
+        fn tracklist_set_shuffle(&self, on: bool) {
+            self.record(format!("set_shuffle({})", on));
+        }
+        fn playback_set_volume(&self, volume: u8) {
+            self.record(format!("set_volume({})", volume));
+        }
     }
 
     /// Snapshot with sensible defaults for restore tests.
@@ -868,7 +896,10 @@ mod tests {
 
     fn steps(spec: &[(u64, u8)]) -> Vec<EscalationStep> {
         spec.iter()
-            .map(|(s, v)| EscalationStep { after_secs: *s, volume: *v })
+            .map(|(s, v)| EscalationStep {
+                after_secs: *s,
+                volume: *v,
+            })
             .collect()
     }
 
@@ -892,7 +923,11 @@ mod tests {
 
         assert!(fsm.is_firing());
         match fsm.state() {
-            EpisodeState::Escalating { step_index, plan: p, .. } => {
+            EpisodeState::Escalating {
+                step_index,
+                plan: p,
+                ..
+            } => {
                 assert_eq!(*step_index, 0);
                 assert_eq!(p.max_volume, 80);
                 assert_eq!(p.escalation_steps.len(), 2);
@@ -934,8 +969,13 @@ mod tests {
     fn dismiss_restores_snapshot_from_escalating() {
         let (ctrl, calls) = MockControl::new(vec![snap_playing("file:///music/a.mp3", 120000, 25)]);
         let mut fsm = EpisodeController::new(ctrl);
-        fsm.fire("1".to_string(), &EpisodePlan::simple("file:///alarm.mp3", 90));
-        { calls.lock().unwrap().clear(); }
+        fsm.fire(
+            "1".to_string(),
+            &EpisodePlan::simple("file:///alarm.mp3", 90),
+        );
+        {
+            calls.lock().unwrap().clear();
+        }
 
         fsm.dismiss();
         assert!(matches!(fsm.state(), EpisodeState::Dismissed));
@@ -969,7 +1009,9 @@ mod tests {
             None,
         );
         fsm.fire("1".to_string(), &plan);
-        { calls.lock().unwrap().clear(); }
+        {
+            calls.lock().unwrap().clear();
+        }
 
         // Capture the fire_time from the state.
         let fire_time = match fsm.state() {
@@ -979,11 +1021,17 @@ mod tests {
 
         // Tick before 30s — still step 0, no command.
         fsm.advance_escalation(fire_time + Duration::from_secs(10));
-        assert!(calls.lock().unwrap().is_empty(), "no command before next step");
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "no command before next step"
+        );
 
         // Tick at 31s — advance to step 1 (volume 60).
         fsm.advance_escalation(fire_time + Duration::from_secs(31));
-        assert_eq!({ calls.lock().unwrap().clone() }, vec!["set_volume(60)".to_string()]);
+        assert_eq!(
+            { calls.lock().unwrap().clone() },
+            vec!["set_volume(60)".to_string()]
+        );
         let idx = match fsm.state() {
             EpisodeState::Escalating { step_index, .. } => *step_index,
             _ => unreachable!(),
@@ -991,28 +1039,41 @@ mod tests {
         assert_eq!(idx, 1);
 
         // Another tick at 31s — idempotent, no new command.
-        { calls.lock().unwrap().clear(); }
+        {
+            calls.lock().unwrap().clear();
+        }
         fsm.advance_escalation(fire_time + Duration::from_secs(31));
         assert!(calls.lock().unwrap().is_empty(), "idempotent advance");
 
         // Tick at 65s — advance to step 2 (volume 80).
         fsm.advance_escalation(fire_time + Duration::from_secs(65));
-        assert_eq!({ calls.lock().unwrap().clone() }, vec!["set_volume(80)".to_string()]);
+        assert_eq!(
+            { calls.lock().unwrap().clone() },
+            vec!["set_volume(80)".to_string()]
+        );
     }
 
     #[test]
     fn advance_escalation_is_noop_with_no_steps() {
         let (ctrl, calls) = MockControl::new(vec![MopidySnapshot::default()]);
         let mut fsm = EpisodeController::new(ctrl);
-        fsm.fire("1".to_string(), &EpisodePlan::simple("file:///alarm.mp3", 40));
-        { calls.lock().unwrap().clear(); }
+        fsm.fire(
+            "1".to_string(),
+            &EpisodePlan::simple("file:///alarm.mp3", 40),
+        );
+        {
+            calls.lock().unwrap().clear();
+        }
 
         let fire_time = match fsm.state() {
             EpisodeState::Escalating { fire_time, .. } => *fire_time,
             _ => unreachable!(),
         };
         fsm.advance_escalation(fire_time + Duration::from_secs(120));
-        assert!(calls.lock().unwrap().is_empty(), "no escalation without steps");
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "no escalation without steps"
+        );
     }
 
     #[test]
@@ -1033,14 +1094,19 @@ mod tests {
             "file:///bad.mp3".to_string(),
             80,
             Some(steps(&[(0, 20), (30, 60)])),
-            Some(vec!["spotify:backup1".to_string(), "file:///beep.mp3".to_string()]),
+            Some(vec![
+                "spotify:backup1".to_string(),
+                "file:///beep.mp3".to_string(),
+            ]),
             10,
             3,
             None,
         );
         fsm.fire("1".to_string(), &plan);
         // We are at step 0 / volume 20 (no time has elapsed).
-        { calls.lock().unwrap().clear(); }
+        {
+            calls.lock().unwrap().clear();
+        }
 
         // Playback goes Stopped within the grace window → advance to backup1.
         fsm.on_playback_state_changed(PlaybackState::Stopped);
@@ -1088,8 +1154,10 @@ mod tests {
 
         // Second failure → chain exhausted → episode ends.
         fsm.on_playback_state_changed(PlaybackState::Stopped);
-        assert!(matches!(fsm.state(), EpisodeState::Dismissed),
-            "episode should be Dismissed after the chain is exhausted");
+        assert!(
+            matches!(fsm.state(), EpisodeState::Dismissed),
+            "episode should be Dismissed after the chain is exhausted"
+        );
     }
 
     #[test]
@@ -1110,7 +1178,10 @@ mod tests {
         // Advance the source_start past the grace window by sleeping.
         std::thread::sleep(DEFAULT_GRACE_WINDOW + Duration::from_secs(1));
         fsm.on_playback_state_changed(PlaybackState::Stopped);
-        assert!(fsm.is_firing(), "stopped outside grace window does not advance chain");
+        assert!(
+            fsm.is_firing(),
+            "stopped outside grace window does not advance chain"
+        );
     }
 
     // ── Snooze ────────────────────────────────────────────────────────────
@@ -1136,9 +1207,17 @@ mod tests {
             _ => unreachable!(),
         };
         fsm.advance_escalation(fire_time + Duration::from_secs(65));
-        assert_eq!(match fsm.state() { EpisodeState::Escalating { step_index, .. } => *step_index, _ => unreachable!() }, 2);
+        assert_eq!(
+            match fsm.state() {
+                EpisodeState::Escalating { step_index, .. } => *step_index,
+                _ => unreachable!(),
+            },
+            2
+        );
 
-        { calls.lock().unwrap().clear(); }
+        {
+            calls.lock().unwrap().clear();
+        }
         fsm.snooze(DEFAULT_SNOOZE_DURATION);
 
         assert!(!fsm.is_firing(), "overlay hidden during Snoozing");
@@ -1174,7 +1253,9 @@ mod tests {
         // Advance to step 2.
         fsm.advance_escalation(fire_time + Duration::from_secs(65));
         fsm.snooze(Duration::from_millis(10));
-        { calls.lock().unwrap().clear(); }
+        {
+            calls.lock().unwrap().clear();
+        }
 
         // Wait for snooze_until to pass, then tick.
         std::thread::sleep(Duration::from_millis(20));
@@ -1182,8 +1263,10 @@ mod tests {
 
         assert!(fsm.is_firing(), "re-fire returns to Escalating");
         match fsm.state() {
-            EpisodeState::Escalating { step_index, .. } => assert_eq!(*step_index, 2,
-                "escalation resumes from preserved step, not step 0"),
+            EpisodeState::Escalating { step_index, .. } => assert_eq!(
+                *step_index, 2,
+                "escalation resumes from preserved step, not step 0"
+            ),
             other => panic!("expected Escalating, got {:?}", other),
         }
         // Re-fire issued the alarm source + step-2 volume (80).
@@ -1205,7 +1288,10 @@ mod tests {
     fn dismiss_from_snoozing_cancels_snooze() {
         let (ctrl, _calls) = MockControl::new(vec![snap_playing("file:///music/a.mp3", 1000, 20)]);
         let mut fsm = EpisodeController::new(ctrl);
-        fsm.fire("1".to_string(), &EpisodePlan::simple("file:///alarm.mp3", 90));
+        fsm.fire(
+            "1".to_string(),
+            &EpisodePlan::simple("file:///alarm.mp3", 90),
+        );
         fsm.snooze(DEFAULT_SNOOZE_DURATION);
         assert!(matches!(fsm.state(), EpisodeState::Snoozing { .. }));
 
@@ -1223,23 +1309,43 @@ mod tests {
             Some(steps(&[(0, 20), (30, 60), (60, 80)])),
             None,
             10,
-            1,  // Set max_snoozes to 1 for this test
+            1, // Set max_snoozes to 1 for this test
             None,
         );
         fsm.fire("1".to_string(), &plan);
 
         // First snooze should work
         fsm.snooze(DEFAULT_SNOOZE_DURATION);
-        assert!(matches!(fsm.state(), EpisodeState::Snoozing { snooze_count: 1, .. }));
+        assert!(matches!(
+            fsm.state(),
+            EpisodeState::Snoozing {
+                snooze_count: 1,
+                ..
+            }
+        ));
 
         // Refire to get back to Escalating
         fsm.check_snooze_refire(Instant::now() + DEFAULT_SNOOZE_DURATION);
-        assert!(matches!(fsm.state(), EpisodeState::Escalating { snooze_count: 1, .. }));
+        assert!(matches!(
+            fsm.state(),
+            EpisodeState::Escalating {
+                snooze_count: 1,
+                ..
+            }
+        ));
 
         // Second snooze should be refused
-        { calls.lock().unwrap().clear(); }
+        {
+            calls.lock().unwrap().clear();
+        }
         fsm.snooze(DEFAULT_SNOOZE_DURATION);
-        assert!(matches!(fsm.state(), EpisodeState::Escalating { snooze_count: 1, .. }));
+        assert!(matches!(
+            fsm.state(),
+            EpisodeState::Escalating {
+                snooze_count: 1,
+                ..
+            }
+        ));
         // No restore commands should be issued
         assert!(calls.lock().unwrap().is_empty());
     }
@@ -1284,9 +1390,17 @@ mod tests {
         let (ctrl, calls) = MockControl::new(vec![first, second]);
         let mut fsm = EpisodeController::new(ctrl);
 
-        fsm.fire("1".to_string(), &EpisodePlan::simple("file:///alarm1.mp3", 90));
-        { calls.lock().unwrap().clear(); }
-        fsm.fire("2".to_string(), &EpisodePlan::simple("file:///alarm2.mp3", 80));
+        fsm.fire(
+            "1".to_string(),
+            &EpisodePlan::simple("file:///alarm1.mp3", 90),
+        );
+        {
+            calls.lock().unwrap().clear();
+        }
+        fsm.fire(
+            "2".to_string(),
+            &EpisodePlan::simple("file:///alarm2.mp3", 80),
+        );
 
         match fsm.state() {
             EpisodeState::Escalating { alarm_id, .. } => assert_eq!(*alarm_id, "2".to_string()),
@@ -1304,8 +1418,13 @@ mod tests {
     fn not_connected_failure_stays_active() {
         let (ctrl, calls) = MockControl::new(vec![MopidySnapshot::default()]);
         let mut fsm = EpisodeController::new(ctrl);
-        fsm.fire("1".to_string(), &EpisodePlan::simple("file:///alarm.mp3", 90));
-        { calls.lock().unwrap().clear(); }
+        fsm.fire(
+            "1".to_string(),
+            &EpisodePlan::simple("file:///alarm.mp3", 90),
+        );
+        {
+            calls.lock().unwrap().clear();
+        }
 
         fsm.on_command_failure("playback.play", "NotConnected");
         assert!(fsm.is_active(), "episode stays active on NotConnected");
@@ -1316,7 +1435,10 @@ mod tests {
     fn other_command_failure_dismisses() {
         let (ctrl, _calls) = MockControl::new(vec![snap_playing("file:///music/a.mp3", 1000, 20)]);
         let mut fsm = EpisodeController::new(ctrl);
-        fsm.fire("1".to_string(), &EpisodePlan::simple("file:///alarm.mp3", 90));
+        fsm.fire(
+            "1".to_string(),
+            &EpisodePlan::simple("file:///alarm.mp3", 90),
+        );
         fsm.on_command_failure("playback.play", "RPCError: bad source");
         assert!(matches!(fsm.state(), EpisodeState::Dismissed));
     }
@@ -1327,7 +1449,10 @@ mod tests {
     fn shutdown_restore_from_escalating() {
         let (ctrl, _calls) = MockControl::new(vec![snap_playing("file:///music/a.mp3", 1000, 20)]);
         let mut fsm = EpisodeController::new(ctrl);
-        fsm.fire("1".to_string(), &EpisodePlan::simple("file:///alarm.mp3", 90));
+        fsm.fire(
+            "1".to_string(),
+            &EpisodePlan::simple("file:///alarm.mp3", 90),
+        );
         fsm.shutdown_restore();
         assert!(matches!(fsm.state(), EpisodeState::Dismissed));
     }
@@ -1336,7 +1461,10 @@ mod tests {
     fn shutdown_restore_from_snoozing() {
         let (ctrl, _calls) = MockControl::new(vec![snap_playing("file:///music/a.mp3", 1000, 20)]);
         let mut fsm = EpisodeController::new(ctrl);
-        fsm.fire("1".to_string(), &EpisodePlan::simple("file:///alarm.mp3", 90));
+        fsm.fire(
+            "1".to_string(),
+            &EpisodePlan::simple("file:///alarm.mp3", 90),
+        );
         fsm.snooze(DEFAULT_SNOOZE_DURATION);
         fsm.shutdown_restore();
         assert!(matches!(fsm.state(), EpisodeState::Dismissed));
@@ -1384,24 +1512,47 @@ mod tests {
         let before_enter = *entered.lock().unwrap();
         let before_exit = *exited.lock().unwrap();
 
-        fsm.fire("42".to_string(), &EpisodePlan::simple("file:///alarm.mp3", 90));
+        fsm.fire(
+            "42".to_string(),
+            &EpisodePlan::simple("file:///alarm.mp3", 90),
+        );
         assert_eq!(*entered.lock().unwrap(), before_enter + 1);
-        assert_eq!(*exited.lock().unwrap(), before_exit, "span must not exit on fire");
+        assert_eq!(
+            *exited.lock().unwrap(),
+            before_exit,
+            "span must not exit on fire"
+        );
 
         // Snooze: span stays entered (held across Escalating ↔ Snoozing).
         fsm.snooze(DEFAULT_SNOOZE_DURATION);
-        assert_eq!(*exited.lock().unwrap(), before_exit, "span must not exit on snooze");
+        assert_eq!(
+            *exited.lock().unwrap(),
+            before_exit,
+            "span must not exit on snooze"
+        );
 
         // Dismiss: span exits on restore completion.
         fsm.dismiss();
-        assert_eq!(*exited.lock().unwrap(), before_exit + 1, "span exits on dismiss");
+        assert_eq!(
+            *exited.lock().unwrap(),
+            before_exit + 1,
+            "span exits on dismiss"
+        );
     }
 
     // ── EpisodePlan helpers ──────────────────────────────────────────────
 
     #[test]
     fn plan_volume_at_uses_steps_then_max() {
-        let plan = EpisodePlan::new("u".to_string(), 80, Some(steps(&[(0, 20), (30, 60)])), None, 10, 3, None);
+        let plan = EpisodePlan::new(
+            "u".to_string(),
+            80,
+            Some(steps(&[(0, 20), (30, 60)])),
+            None,
+            10,
+            3,
+            None,
+        );
         assert_eq!(plan.volume_at(0), 20);
         assert_eq!(plan.volume_at(1), 60);
         // No-steps plan returns max_volume.
@@ -1411,7 +1562,15 @@ mod tests {
 
     #[test]
     fn plan_has_next_fallback_logic() {
-        let plan = EpisodePlan::new("p".to_string(), 80, None, Some(vec!["a".into(), "b".into()]), 10, 3, None);
+        let plan = EpisodePlan::new(
+            "p".to_string(),
+            80,
+            None,
+            Some(vec!["a".into(), "b".into()]),
+            10,
+            3,
+            None,
+        );
         assert!(plan.has_next_fallback(), "primary → first fallback exists");
         assert_eq!(plan.next_fallback_index(), Some(0));
 
@@ -1423,23 +1582,34 @@ mod tests {
     #[test]
     fn plan_appends_bundled_beep_to_fallback_chain() {
         let plan = EpisodePlan::new(
-            "primary".to_string(), 
-            80, 
-            None, 
-            Some(vec!["fallback1".into(), "fallback2".into()]), 
-            10, 
+            "primary".to_string(),
+            80,
+            None,
+            Some(vec!["fallback1".into(), "fallback2".into()]),
+            10,
             3,
-            Some("file:///beep.mp3".to_string())
+            Some("file:///beep.mp3".to_string()),
         );
-        
+
         // Should have original fallbacks plus the beep
-        assert_eq!(plan.fallback_chain, vec!["fallback1", "fallback2", "file:///beep.mp3"]);
-        
+        assert_eq!(
+            plan.fallback_chain,
+            vec!["fallback1", "fallback2", "file:///beep.mp3"]
+        );
+
         // Should still have next fallback logic working
         assert!(plan.has_next_fallback());
-        
+
         // Simple plan with beep should just have the beep
-        let simple = EpisodePlan::new("p".to_string(), 80, None, None, 10, 3, Some("file:///beep.mp3".to_string()));
+        let simple = EpisodePlan::new(
+            "p".to_string(),
+            80,
+            None,
+            None,
+            10,
+            3,
+            Some("file:///beep.mp3".to_string()),
+        );
         assert_eq!(simple.fallback_chain, vec!["file:///beep.mp3"]);
     }
 }

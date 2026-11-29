@@ -243,7 +243,8 @@ mod tests {
         s.set_google_refresh_token("first".to_string(), &p).unwrap();
         assert_eq!(file_mode(&p).unwrap() & 0o777, 0o600);
 
-        s.set_google_refresh_token("second".to_string(), &p).unwrap();
+        s.set_google_refresh_token("second".to_string(), &p)
+            .unwrap();
         assert_eq!(file_mode(&p).unwrap() & 0o777, 0o600);
         let loaded = Secrets::load(&p).unwrap();
         assert_eq!(loaded.google_refresh_token.as_deref(), Some("second"));
@@ -262,7 +263,10 @@ mod tests {
         assert!(s.clear_google_refresh_token(&p).unwrap(), "had a token");
         let loaded = Secrets::load(&p).unwrap();
         assert!(loaded.google_refresh_token.is_none());
-        assert!(!s.clear_google_refresh_token(&p).unwrap(), "already cleared");
+        assert!(
+            !s.clear_google_refresh_token(&p).unwrap(),
+            "already cleared"
+        );
 
         let _ = std::fs::remove_file(&p);
     }
@@ -274,7 +278,10 @@ mod tests {
         let p = temp_path("malformed");
         let _ = std::fs::remove_file(&p);
         std::fs::write(&p, b"{not valid json").unwrap();
-        assert!(Secrets::load(&p).is_err(), "malformed secrets.json must error");
+        assert!(
+            Secrets::load(&p).is_err(),
+            "malformed secrets.json must error"
+        );
         let _ = std::fs::remove_file(&p);
     }
 
@@ -294,7 +301,8 @@ mod tests {
         assert!(!dir.exists());
 
         let mut s = Secrets::default();
-        s.set_google_refresh_token("tok".to_string(), &p).expect("save creates parent");
+        s.set_google_refresh_token("tok".to_string(), &p)
+            .expect("save creates parent");
 
         assert!(p.exists());
         assert_eq!(file_mode(&p).unwrap() & 0o777, 0o600);

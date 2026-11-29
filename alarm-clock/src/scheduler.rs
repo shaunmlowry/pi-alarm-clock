@@ -322,7 +322,10 @@ where
 
         // Emit an event under the span so the span + fields appear in
         // journald/fmt output for every tick (task 1.3).
-        info!(alarms_evaluated, fired, skipped_missed, skipped_holiday, "scheduler tick");
+        info!(
+            alarms_evaluated,
+            fired, skipped_missed, skipped_holiday, "scheduler tick"
+        );
 
         TickReport {
             alarms_evaluated,
@@ -354,7 +357,10 @@ where
             }
             HolidayPolicy::ShiftForward => {
                 // Resolve the alarm's stored timezone once.
-                let tz: Tz = alarm.timezone.parse().unwrap_or(chrono_tz::Canada::Mountain);
+                let tz: Tz = alarm
+                    .timezone
+                    .parse()
+                    .unwrap_or(chrono_tz::Canada::Mountain);
                 let wall_time = alarm.next_fire.time();
                 let fire_date = alarm.next_fire.date_naive();
 
@@ -374,9 +380,7 @@ where
                     // Same scheduled wall-clock time on the first non-holiday
                     // date, interpreted in the alarm's stored timezone.
                     let target_local = match tz
-                        .from_local_datetime(
-                            &target_date.and_time(wall_time),
-                        )
+                        .from_local_datetime(&target_date.and_time(wall_time))
                         .single()
                     {
                         Some(dt) => dt.with_timezone(&Local),
@@ -399,7 +403,8 @@ where
                         policy = "ShiftForward",
                         "holiday active — alarm shifted forward to next non-holiday",
                     );
-                    self.source.set_next_fire(alarm.id.clone(), target_local, now);
+                    self.source
+                        .set_next_fire(alarm.id.clone(), target_local, now);
                 } else {
                     // 30-day cap exceeded — fall back to Suppress.
                     info!(
@@ -462,7 +467,11 @@ mod tests {
     impl AlarmSource for MockSource {
         fn due_alarms(&mut self, now: DateTime<Local>) -> Vec<DueAlarm> {
             self.nows.push(now);
-            self.alarms.iter().filter(|a| a.next_fire <= now).cloned().collect()
+            self.alarms
+                .iter()
+                .filter(|a| a.next_fire <= now)
+                .cloned()
+                .collect()
         }
         fn recompute_next_fire(&mut self, id: AlarmId, now: DateTime<Local>) {
             self.recomputed.push((id.clone(), now));
@@ -515,7 +524,9 @@ mod tests {
     }
 
     fn t(year: i32, month: u32, day: u32, hour: u32, min: u32) -> DateTime<Local> {
-        Local.with_ymd_and_hms(year, month, day, hour, min, 0).unwrap()
+        Local
+            .with_ymd_and_hms(year, month, day, hour, min, 0)
+            .unwrap()
     }
 
     // ── Task 1.4: a due alarm fires ─────────────────────────────────────
@@ -540,10 +551,21 @@ mod tests {
         assert_eq!(report.fired, 1);
         assert_eq!(report.skipped_missed, 0);
 
-        let Scheduler { source, fsm, clock: _, booted, .. } = sched;
-        assert_eq!(fsm.fired, vec!["1".to_string()], "FSM should have fired alarm 1");
+        let Scheduler {
+            source,
+            fsm,
+            clock: _,
+            booted,
+            ..
+        } = sched;
         assert_eq!(
-            source.recomputed, vec![("1".to_string(), fire)],
+            fsm.fired,
+            vec!["1".to_string()],
+            "FSM should have fired alarm 1"
+        );
+        assert_eq!(
+            source.recomputed,
+            vec![("1".to_string(), fire)],
             "next_fire should have been recomputed for alarm 1",
         );
         assert!(booted, "scheduler should be marked booted after first tick");
@@ -577,7 +599,13 @@ mod tests {
         assert_eq!(report.fired, 0, "nothing should fire");
         assert_eq!(report.skipped_missed, 0);
 
-        let Scheduler { source, fsm, clock: _, booted: _, .. } = sched;
+        let Scheduler {
+            source,
+            fsm,
+            clock: _,
+            booted: _,
+            ..
+        } = sched;
         assert!(fsm.fired.is_empty(), "FSM should not have fired");
         assert!(
             source.recomputed.is_empty(),
@@ -609,17 +637,36 @@ mod tests {
         assert_eq!(r1.fired, 0, "tick before fire time should not fire");
 
         // Advance the mock clock to the fire time and tick again.
-        let Scheduler { source, fsm, mut clock, booted, .. } = sched;
+        let Scheduler {
+            source,
+            fsm,
+            mut clock,
+            booted,
+            ..
+        } = sched;
         clock.set(fire);
         // Re-bind to keep ticking the same scheduler instance.
-        let mut sched = Scheduler { source, fsm, clock, booted, holidays: NoHolidays };
+        let mut sched = Scheduler {
+            source,
+            fsm,
+            clock,
+            booted,
+            holidays: NoHolidays,
+        };
         let r2 = sched.tick();
         assert_eq!(r2.fired, 1, "tick at fire time should fire");
 
-        let Scheduler { source, fsm, clock: _, booted: _, .. } = sched;
+        let Scheduler {
+            source,
+            fsm,
+            clock: _,
+            booted: _,
+            ..
+        } = sched;
         // The clock was consulted twice (once per tick), proving re-read.
         assert_eq!(
-            source.nows, vec![before, fire],
+            source.nows,
+            vec![before, fire],
             "clock should be re-read on each tick",
         );
         assert_eq!(fsm.fired, vec!["3".to_string()]);
@@ -648,10 +695,20 @@ mod tests {
         assert_eq!(r1.fired, 0, "missed alarm must not fire");
         assert_eq!(r1.skipped_missed, 1);
 
-        let Scheduler { source, fsm, mut clock, booted, .. } = sched;
-        assert!(fsm.fired.is_empty(), "FSM must not fire a missed-on-boot alarm");
+        let Scheduler {
+            source,
+            fsm,
+            mut clock,
+            booted,
+            ..
+        } = sched;
+        assert!(
+            fsm.fired.is_empty(),
+            "FSM must not fire a missed-on-boot alarm"
+        );
         assert_eq!(
-            source.recomputed, vec![("7".to_string(), now)],
+            source.recomputed,
+            vec![("7".to_string(), now)],
             "next_fire should be recomputed (advanced) for the skipped alarm",
         );
         assert_eq!(
@@ -664,12 +721,27 @@ mod tests {
         // Second tick at the same `now`: the alarm's next_fire is now in the
         // future, so the store does not surface it and it does not re-fire.
         clock.set(now);
-        let mut sched = Scheduler { source, fsm, clock, booted, holidays: NoHolidays };
+        let mut sched = Scheduler {
+            source,
+            fsm,
+            clock,
+            booted,
+            holidays: NoHolidays,
+        };
         let r2 = sched.tick();
-        assert_eq!(r2.fired, 0, "second tick should not re-fire the missed alarm");
+        assert_eq!(
+            r2.fired, 0,
+            "second tick should not re-fire the missed alarm"
+        );
         assert_eq!(r2.skipped_missed, 0);
 
-        let Scheduler { source, fsm, clock: _, booted: _, .. } = sched;
+        let Scheduler {
+            source,
+            fsm,
+            clock: _,
+            booted: _,
+            ..
+        } = sched;
         assert!(fsm.fired.is_empty());
         // Only one recompute (from the first-tick skip) ever happened.
         assert_eq!(source.recomputed.len(), 1);
@@ -691,7 +763,13 @@ mod tests {
         assert_eq!(r.fired, 1, "now == next_fire at boot should fire, not skip");
         assert_eq!(r.skipped_missed, 0);
 
-        let Scheduler { source: _, fsm, clock: _, booted: _, .. } = sched;
+        let Scheduler {
+            source: _,
+            fsm,
+            clock: _,
+            booted: _,
+            ..
+        } = sched;
         assert_eq!(fsm.fired, vec!["9".to_string()]);
     }
 
@@ -853,17 +931,17 @@ mod tests {
         let now = t(2026, 6, 29, 10, 0);
         let mut clock = MockClock::default();
         clock.set(now);
-        let mut sched = Scheduler::new(
-            MockSource::default(),
-            MockFsm::default(),
-            clock,
-        );
+        let mut sched = Scheduler::new(MockSource::default(), MockFsm::default(), clock);
         let report = sched.tick();
         assert_eq!(report.alarms_evaluated, 0);
         assert_eq!(report.fired, 0);
 
         assert!(
-            entered.lock().unwrap().iter().any(|n| n == "scheduler_tick"),
+            entered
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|n| n == "scheduler_tick"),
             "scheduler_tick span should be entered even with no due alarms",
         );
         let spans = spans.lock().unwrap();
@@ -896,7 +974,13 @@ mod tests {
         let mut sched = Scheduler::new(MockSource::default(), fsm, clock);
         sched.tick();
 
-        let Scheduler { source: _, fsm, clock: _, booted: _, .. } = sched;
+        let Scheduler {
+            source: _,
+            fsm,
+            clock: _,
+            booted: _,
+            ..
+        } = sched;
         assert_eq!(fsm.tick_count, 1, "on_tick called once per tick");
         assert_eq!(fsm.last_now, Some(now), "on_tick received the re-read now");
     }
@@ -908,11 +992,7 @@ mod tests {
         let now = t(2026, 6, 29, 10, 0);
         let mut clock = MockClock::default();
         clock.set(now);
-        let mut sched = Scheduler::new(
-            MockSource::default(),
-            NoopEpisodeFsm,
-            clock,
-        );
+        let mut sched = Scheduler::new(MockSource::default(), NoopEpisodeFsm, clock);
         // No panic:
         sched.tick();
         assert!(true, "noop on_tick did not panic");
@@ -949,11 +1029,15 @@ mod tests {
         let mut clock = MockClock::default();
         clock.set(fire);
         let mut source = MockSource::default();
-        source.alarms.push(due_pol("h1", fire, HolidayPolicy::Suppress));
+        source
+            .alarms
+            .push(due_pol("h1", fire, HolidayPolicy::Suppress));
         let fsm = MockFsm::default();
 
         let mut holidays = MockHolidays::default();
-        holidays.dates.insert(chrono::NaiveDate::from_ymd_opt(2026, 7, 1).unwrap());
+        holidays
+            .dates
+            .insert(chrono::NaiveDate::from_ymd_opt(2026, 7, 1).unwrap());
 
         let mut sched = Scheduler::new(source, fsm, clock).with_holidays(holidays);
         let report = sched.tick();
@@ -962,10 +1046,17 @@ mod tests {
         assert_eq!(report.skipped_holiday, 1);
         assert_eq!(report.skipped_missed, 0);
 
-        let Scheduler { source, fsm, clock: _, booted: _, holidays: _ } = sched;
+        let Scheduler {
+            source,
+            fsm,
+            clock: _,
+            booted: _,
+            holidays: _,
+        } = sched;
         assert!(fsm.fired.is_empty(), "FSM must not have fired");
         assert_eq!(
-            source.recomputed.len(), 1,
+            source.recomputed.len(),
+            1,
             "Suppress advances next_fire via recompute",
         );
         // MockSource advances by +1 day → next_fire is the day after the
@@ -980,11 +1071,15 @@ mod tests {
         let mut clock = MockClock::default();
         clock.set(fire);
         let mut source = MockSource::default();
-        source.alarms.push(due_pol("h2", fire, HolidayPolicy::Ignore));
+        source
+            .alarms
+            .push(due_pol("h2", fire, HolidayPolicy::Ignore));
         let fsm = MockFsm::default();
 
         let mut holidays = MockHolidays::default();
-        holidays.dates.insert(chrono::NaiveDate::from_ymd_opt(2026, 7, 1).unwrap());
+        holidays
+            .dates
+            .insert(chrono::NaiveDate::from_ymd_opt(2026, 7, 1).unwrap());
 
         let mut sched = Scheduler::new(source, fsm, clock).with_holidays(holidays);
         let report = sched.tick();
@@ -992,7 +1087,13 @@ mod tests {
         assert_eq!(report.fired, 1, "Ignore alarm fires on a holiday");
         assert_eq!(report.skipped_holiday, 0);
 
-        let Scheduler { source, fsm, clock: _, booted: _, holidays: _ } = sched;
+        let Scheduler {
+            source,
+            fsm,
+            clock: _,
+            booted: _,
+            holidays: _,
+        } = sched;
         assert_eq!(fsm.fired, vec!["h2".to_string()]);
         assert_eq!(source.recomputed.len(), 1);
     }
@@ -1004,7 +1105,9 @@ mod tests {
         let mut clock = MockClock::default();
         clock.set(fire);
         let mut source = MockSource::default();
-        source.alarms.push(due_pol("h3", fire, HolidayPolicy::Suppress));
+        source
+            .alarms
+            .push(due_pol("h3", fire, HolidayPolicy::Suppress));
         let fsm = MockFsm::default();
 
         let holidays = MockHolidays::default(); // no holidays
@@ -1015,7 +1118,13 @@ mod tests {
         assert_eq!(report.fired, 1, "Suppress alarm fires on a non-holiday");
         assert_eq!(report.skipped_holiday, 0);
 
-        let Scheduler { source, fsm, clock: _, booted: _, holidays: _ } = sched;
+        let Scheduler {
+            source,
+            fsm,
+            clock: _,
+            booted: _,
+            holidays: _,
+        } = sched;
         assert_eq!(fsm.fired, vec!["h3".to_string()]);
     }
 
@@ -1028,11 +1137,15 @@ mod tests {
         let mut clock = MockClock::default();
         clock.set(fire);
         let mut source = MockSource::default();
-        source.alarms.push(due_pol("h4", fire, HolidayPolicy::Suppress));
+        source
+            .alarms
+            .push(due_pol("h4", fire, HolidayPolicy::Suppress));
         let fsm = MockFsm::default();
 
         let mut holidays = MockHolidays::default();
-        holidays.dates.insert(chrono::NaiveDate::from_ymd_opt(2026, 7, 15).unwrap());
+        holidays
+            .dates
+            .insert(chrono::NaiveDate::from_ymd_opt(2026, 7, 15).unwrap());
 
         let mut sched = Scheduler::new(source, fsm, clock).with_holidays(holidays);
         let report = sched.tick();
@@ -1051,31 +1164,54 @@ mod tests {
         let mut clock = MockClock::default();
         clock.set(fire);
         let mut source = MockSource::default();
-        source.alarms.push(due_pol("h5", fire, HolidayPolicy::ShiftForward));
+        source
+            .alarms
+            .push(due_pol("h5", fire, HolidayPolicy::ShiftForward));
         let fsm = MockFsm::default();
 
         let mut holidays = MockHolidays::default();
-        holidays.dates.insert(chrono::NaiveDate::from_ymd_opt(2026, 7, 1).unwrap());
-        holidays.dates.insert(chrono::NaiveDate::from_ymd_opt(2026, 7, 2).unwrap());
-        holidays.dates.insert(chrono::NaiveDate::from_ymd_opt(2026, 7, 3).unwrap());
+        holidays
+            .dates
+            .insert(chrono::NaiveDate::from_ymd_opt(2026, 7, 1).unwrap());
+        holidays
+            .dates
+            .insert(chrono::NaiveDate::from_ymd_opt(2026, 7, 2).unwrap());
+        holidays
+            .dates
+            .insert(chrono::NaiveDate::from_ymd_opt(2026, 7, 3).unwrap());
 
         let mut sched = Scheduler::new(source, fsm, clock).with_holidays(holidays);
         let report = sched.tick();
 
-        assert_eq!(report.fired, 0, "ShiftForward alarm must not fire on holiday days");
+        assert_eq!(
+            report.fired, 0,
+            "ShiftForward alarm must not fire on holiday days"
+        );
         assert_eq!(report.skipped_holiday, 1);
 
-        let Scheduler { source, fsm, clock: _, booted: _, holidays: _ } = sched;
+        let Scheduler {
+            source,
+            fsm,
+            clock: _,
+            booted: _,
+            holidays: _,
+        } = sched;
         assert!(fsm.fired.is_empty());
         // The source was asked to set next_fire to a specific target date (not
         // recomputed from the rule), and no recompute happened.
         assert_eq!(source.set_fires.len(), 1, "ShiftForward uses set_next_fire");
-        assert!(source.recomputed.is_empty(), "ShiftForward does not recompute");
+        assert!(
+            source.recomputed.is_empty(),
+            "ShiftForward does not recompute"
+        );
 
         let (id, target) = &source.set_fires[0];
         assert_eq!(id, "h5");
         // Target is the first non-holiday (Jul 4) at the same wall-clock time.
-        assert_eq!(target.date_naive(), chrono::NaiveDate::from_ymd_opt(2026, 7, 4).unwrap());
+        assert_eq!(
+            target.date_naive(),
+            chrono::NaiveDate::from_ymd_opt(2026, 7, 4).unwrap()
+        );
         assert_eq!(target.time(), fire.time());
 
         // The mock source set the alarm's next_fire to the target.
@@ -1091,15 +1227,17 @@ mod tests {
         let mut clock = MockClock::default();
         clock.set(fire);
         let mut source = MockSource::default();
-        source.alarms.push(due_pol("h6", fire, HolidayPolicy::ShiftForward));
+        source
+            .alarms
+            .push(due_pol("h6", fire, HolidayPolicy::ShiftForward));
         let fsm = MockFsm::default();
 
         // 31 consecutive holidays starting Jul 1.
         let mut holidays = MockHolidays::default();
         for i in 0..31 {
-            holidays.dates.insert(
-                chrono::NaiveDate::from_ymd_opt(2026, 7, 1).unwrap() + Duration::days(i),
-            );
+            holidays
+                .dates
+                .insert(chrono::NaiveDate::from_ymd_opt(2026, 7, 1).unwrap() + Duration::days(i));
         }
 
         let mut sched = Scheduler::new(source, fsm, clock).with_holidays(holidays);
@@ -1108,10 +1246,23 @@ mod tests {
         assert_eq!(report.fired, 0);
         assert_eq!(report.skipped_holiday, 1);
 
-        let Scheduler { source, fsm, clock: _, booted: _, holidays: _ } = sched;
+        let Scheduler {
+            source,
+            fsm,
+            clock: _,
+            booted: _,
+            holidays: _,
+        } = sched;
         // Past the 30-day cap → Suppress fallback → recompute, no set_next_fire.
-        assert!(source.set_fires.is_empty(), "cap exceeded → Suppress fallback, no set_next_fire");
-        assert_eq!(source.recomputed.len(), 1, "cap exceeded → recompute (Suppress)");
+        assert!(
+            source.set_fires.is_empty(),
+            "cap exceeded → Suppress fallback, no set_next_fire"
+        );
+        assert_eq!(
+            source.recomputed.len(),
+            1,
+            "cap exceeded → recompute (Suppress)"
+        );
         // MockSource advances by +1 day.
         assert_eq!(source.alarms[0].next_fire, fire + Duration::days(1));
     }
@@ -1125,7 +1276,9 @@ mod tests {
         let mut clock = MockClock::default();
         clock.set(fire);
         let mut source = MockSource::default();
-        source.alarms.push(due_pol("h7", fire, HolidayPolicy::Suppress));
+        source
+            .alarms
+            .push(due_pol("h7", fire, HolidayPolicy::Suppress));
         let fsm = MockFsm::default();
 
         // No with_holidays → NoHolidays (default).

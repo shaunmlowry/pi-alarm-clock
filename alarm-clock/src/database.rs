@@ -145,8 +145,7 @@ fn migrations() -> &'static [Migration] {
 /// - Exactly one `Connection` per process lifetime, owned by main.
 /// - No `Mutex`, no connection pool — all SQL runs on the main thread.
 pub fn open_connection(path: &str) -> DomainResult<Connection> {
-    let conn = Connection::open(path)
-        .map_err(|e| ConfigError::Database(e))?;
+    let conn = Connection::open(path).map_err(|e| ConfigError::Database(e))?;
 
     // WAL journal mode for concurrent reads + durability.
     // First PRAGMA call returns the old mode and sets to WAL.
@@ -159,13 +158,18 @@ pub fn open_connection(path: &str) -> DomainResult<Connection> {
     // avoids the latency of FULL without sacrificing safety.
     db_pragma_set(&conn, "PRAGMA synchronous = NORMAL")?;
 
-    info!(db_path = path, "SQLite connection opened with WAL + synchronous=NORMAL");
+    info!(
+        db_path = path,
+        "SQLite connection opened with WAL + synchronous=NORMAL"
+    );
     Ok(conn)
 }
 
 /// Helper: execute a single DDL/DML statement and ignore the change count.
 fn db_pragma_set(conn: &Connection, sql: &str) -> DomainResult<()> {
-    conn.execute_batch(sql).map(|_| ()).map_err(ConfigError::Database)
+    conn.execute_batch(sql)
+        .map(|_| ())
+        .map_err(ConfigError::Database)
 }
 
 // ── Task 3.2: user_version migration runner ────────────────────────────────
@@ -175,18 +179,18 @@ fn db_pragma_set(conn: &Connection, sql: &str) -> DomainResult<()> {
 /// Returns `0` for a fresh/empty database (no versions applied yet).
 fn read_user_version(conn: &Connection) -> DomainResult<u32> {
     // user_version is 0 by default; query it.
-    let version: u32 = conn.query_row(
-        "PRAGMA user_version",
-        [],
-        |r| r.get(0),
-    ).map_err(ConfigError::Database)?;
+    let version: u32 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(ConfigError::Database)?;
     Ok(version)
 }
 
 /// Set `user_version` to *v*.
 fn set_user_version(conn: &Connection, v: u32) -> DomainResult<()> {
     let sql = format!("PRAGMA user_version = {}", v);
-    conn.execute_batch(&sql).map(|_| ()).map_err(ConfigError::Database)
+    conn.execute_batch(&sql)
+        .map(|_| ())
+        .map_err(ConfigError::Database)
 }
 
 // ── ConfigStore (Design D3, Task 3.4) ───────────────────────────────────────
@@ -210,11 +214,9 @@ impl<'a> ConfigStore<'a> {
     /// found" is returned as `Ok(None)`.
     pub fn get(&self, key: &str) -> DomainResult<Option<String>> {
         self.conn
-            .query_row(
-                "SELECT value FROM kv_config WHERE key = ?",
-                [key],
-                |r| r.get(0),
-            )
+            .query_row("SELECT value FROM kv_config WHERE key = ?", [key], |r| {
+                r.get(0)
+            })
             .map(Some)
             .or_else(|err| match err {
                 rusqlite::Error::QueryReturnedNoRows => Ok(None),
@@ -259,18 +261,25 @@ impl<'a> ConfigStore<'a> {
 /// If `user_version` >= the highest known migration version, no work is done.
 pub fn run_migrations(conn: &Connection) -> DomainResult<()> {
     let current = read_user_version(conn)?;
-    info!(current_user_version = current, "checking for pending migrations");
+    info!(
+        current_user_version = current,
+        "checking for pending migrations"
+    );
 
     let mut applied_count: u32 = 0;
 
     for mig in migrations() {
         if current >= mig.version {
-            info!(migration_version = mig.version, status = "skipped (already up-to-date or newer)");
+            info!(
+                migration_version = mig.version,
+                status = "skipped (already up-to-date or newer)"
+            );
             continue;
         }
 
         // Apply migration SQL inside a single transaction.
-        let tx = conn.unchecked_transaction()
+        let tx = conn
+            .unchecked_transaction()
             .map_err(ConfigError::Database)?;
 
         tx.execute_batch(mig.sql)
@@ -282,14 +291,10 @@ pub fn run_migrations(conn: &Connection) -> DomainResult<()> {
         // Bump user_version atomically within the transaction.
         set_user_version(&tx, mig.version)?;
 
-        tx.commit()
-            .map_err(ConfigError::Database)?;
+        tx.commit().map_err(ConfigError::Database)?;
 
         applied_count += 1;
-        info!(
-            migration_version = mig.version,
-            "migration applied",
-        );
+        info!(migration_version = mig.version, "migration applied",);
     }
 
     if applied_count == 0 {
@@ -366,19 +371,23 @@ mod tests {
         assert_eq!(read_user_version(&conn).unwrap(), latest);
 
         // schema_meta table exists.
-        let has_schema_meta: bool = conn.query_row(
-            "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type='table' AND name='schema_meta'",
-            [],
-            |r| r.get(0),
-        ).unwrap();
+        let has_schema_meta: bool = conn
+            .query_row(
+                "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type='table' AND name='schema_meta'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
         assert!(has_schema_meta, "schema_meta table should exist");
 
         // kv_config table exists.
-        let has_kv_config: bool = conn.query_row(
-            "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type='table' AND name='kv_config'",
-            [],
-            |r| r.get(0),
-        ).unwrap();
+        let has_kv_config: bool = conn
+            .query_row(
+                "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type='table' AND name='kv_config'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
         assert!(has_kv_config, "kv_config table should exist");
 
         let _ = std::fs::remove_file(&path);
@@ -431,21 +440,26 @@ mod tests {
         let conn: Connection = open_connection(&path).unwrap();
 
         // We can query it directly — no guards, locks, or pools.
-        let jm: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+        let jm: String = conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(jm, "wal");
 
         // run_migrations accepts &Connection (shared reference, no mutex).
         run_migrations(&conn).unwrap();
 
         // Write directly through the bare connection to prove ownership.
-        conn.execute("INSERT OR REPLACE INTO kv_config(key, value) VALUES('test', 'ok')", [])
-            .unwrap();
-
-        let val: String = conn.query_row(
-            "SELECT value FROM kv_config WHERE key='test'",
+        conn.execute(
+            "INSERT OR REPLACE INTO kv_config(key, value) VALUES('test', 'ok')",
             [],
-            |r| r.get(0),
-        ).unwrap();
+        )
+        .unwrap();
+
+        let val: String = conn
+            .query_row("SELECT value FROM kv_config WHERE key='test'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
         assert_eq!(val, "ok");
 
         // Connection drops here; parent scope (main) owns it.
@@ -531,20 +545,26 @@ mod tests {
         run_migrations(&conn).expect("migrations should succeed");
 
         // user_version is now the latest (v3..v7 applied); v2 was not re-applied.
-        assert_eq!(read_user_version(&conn).unwrap(), migrations().last().unwrap().version);
+        assert_eq!(
+            read_user_version(&conn).unwrap(),
+            migrations().last().unwrap().version
+        );
 
         // alarms table intact — row count unchanged.
         let alarm_count_after: i64 = conn
             .query_row("SELECT COUNT(*) FROM alarms", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(alarm_count_after, alarm_count_before, "alarms data must be intact");
+        assert_eq!(
+            alarm_count_after, alarm_count_before,
+            "alarms data must be intact"
+        );
 
         // Verify the specific row is still there.
-        let name: String = conn.query_row(
-            "SELECT name FROM alarms WHERE id = ?",
-            ["test-uuid"],
-            |r| r.get(0),
-        ).unwrap();
+        let name: String = conn
+            .query_row("SELECT name FROM alarms WHERE id = ?", ["test-uuid"], |r| {
+                r.get(0)
+            })
+            .unwrap();
         assert_eq!(name, "Morning Alarm", "alarm row must survive");
 
         // v3 added the new columns; the pre-existing row has NULL for both
@@ -560,19 +580,29 @@ mod tests {
         assert!(fc.is_none(), "fallback_chain NULL on pre-v3 row");
 
         // schema_meta and kv_config from v1 are untouched.
-        let has_schema_meta: bool = conn.query_row(
-            "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type='table' AND name='schema_meta'",
-            [],
-            |r| r.get(0),
-        ).unwrap();
-        assert!(has_schema_meta, "schema_meta must still exist after v2 idempotent skip");
+        let has_schema_meta: bool = conn
+            .query_row(
+                "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type='table' AND name='schema_meta'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            has_schema_meta,
+            "schema_meta must still exist after v2 idempotent skip"
+        );
 
-        let has_kv_config: bool = conn.query_row(
-            "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type='table' AND name='kv_config'",
-            [],
-            |r| r.get(0),
-        ).unwrap();
-        assert!(has_kv_config, "kv_config must still exist after v2 idempotent skip");
+        let has_kv_config: bool = conn
+            .query_row(
+                "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type='table' AND name='kv_config'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            has_kv_config,
+            "kv_config must still exist after v2 idempotent skip"
+        );
 
         let _ = std::fs::remove_file(&path);
     }
@@ -607,10 +637,14 @@ mod tests {
         .expect("should insert v5 alarm");
 
         // Read back both alarms and verify snooze fields.
-        let mut stmt = conn.prepare("SELECT id, snooze_minutes, max_snoozes FROM alarms ORDER BY id").unwrap();
-        let rows: Vec<(String, i64, i64)> = stmt.query_map([], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        }).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT id, snooze_minutes, max_snoozes FROM alarms ORDER BY id")
+            .unwrap();
+        let rows: Vec<(String, i64, i64)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
 
         // v2 alarm gets defaults.
         assert_eq!(rows[0], ("test-v2-alarm".to_string(), 10, 3));
@@ -646,10 +680,14 @@ mod tests {
         run_migrations(&conn).expect("second migration should succeed");
 
         // Verify the alarm is still there with the same values
-        let mut stmt = conn.prepare("SELECT id, snooze_minutes, max_snoozes FROM alarms").unwrap();
-        let rows: Vec<(String, i64, i64)> = stmt.query_map([], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        }).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT id, snooze_minutes, max_snoozes FROM alarms")
+            .unwrap();
+        let rows: Vec<(String, i64, i64)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
 
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0], ("test-alarm".to_string(), 7, 4));
@@ -673,8 +711,12 @@ mod tests {
         // Manually apply v1-v4 migrations to simulate an existing database
         for version in 1..=4 {
             let mig = migrations().iter().find(|m| m.version == version).unwrap();
-            conn.execute_batch(mig.sql).expect(&format!("migration v{} should succeed", version));
-            set_user_version(&conn, version).expect(&format!("setting user_version to {} should succeed", version));
+            conn.execute_batch(mig.sql)
+                .expect(&format!("migration v{} should succeed", version));
+            set_user_version(&conn, version).expect(&format!(
+                "setting user_version to {} should succeed",
+                version
+            ));
         }
 
         // Insert a v4 alarm (without snooze fields)
@@ -688,13 +730,20 @@ mod tests {
         run_migrations(&conn).expect("migrations should succeed");
 
         // Verify user_version is now the latest
-        assert_eq!(read_user_version(&conn).unwrap(), migrations().last().unwrap().version);
+        assert_eq!(
+            read_user_version(&conn).unwrap(),
+            migrations().last().unwrap().version
+        );
 
         // Verify the v4 alarm now has snooze defaults
-        let mut stmt = conn.prepare("SELECT id, snooze_minutes, max_snoozes FROM alarms").unwrap();
-        let rows: Vec<(String, i64, i64)> = stmt.query_map([], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        }).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT id, snooze_minutes, max_snoozes FROM alarms")
+            .unwrap();
+        let rows: Vec<(String, i64, i64)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
 
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0], ("test-v4-alarm".to_string(), 10, 3));
@@ -732,7 +781,9 @@ mod tests {
         )
         .unwrap();
         let default_pol: String = conn
-            .query_row("SELECT holiday_policy FROM alarms WHERE id='t'", [], |r| r.get(0))
+            .query_row("SELECT holiday_policy FROM alarms WHERE id='t'", [], |r| {
+                r.get(0)
+            })
             .unwrap();
         assert_eq!(default_pol, "Suppress");
 
@@ -744,7 +795,10 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert!(has_calendars, "calendars table should exist after v7 migration");
+        assert!(
+            has_calendars,
+            "calendars table should exist after v7 migration"
+        );
         let calendars_count: i64 = conn
             .query_row("SELECT COUNT(*) FROM calendars", [], |r| r.get(0))
             .unwrap();
@@ -771,8 +825,10 @@ mod tests {
         // Manually apply v1–v6 migrations to simulate an existing slice-5 DB.
         for version in 1..=6 {
             let mig = migrations().iter().find(|m| m.version == version).unwrap();
-            conn.execute_batch(mig.sql).expect(&format!("migration v{} should succeed", version));
-            set_user_version(&conn, version).expect(&format!("setting user_version to {}", version));
+            conn.execute_batch(mig.sql)
+                .expect(&format!("migration v{} should succeed", version));
+            set_user_version(&conn, version)
+                .expect(&format!("setting user_version to {}", version));
         }
 
         // Insert a pre-v7 alarm (no holiday_policy column yet).
@@ -911,8 +967,14 @@ mod tests {
 
         // Confirm the specific keys are not present.
         let store2 = ConfigStore::new(&conn);
-        assert!(store2.get("alpha").unwrap().is_none(), "alpha must not exist after rollback");
-        assert!(store2.get("beta").unwrap().is_none(), "beta must not exist after rollback");
+        assert!(
+            store2.get("alpha").unwrap().is_none(),
+            "alpha must not exist after rollback"
+        );
+        assert!(
+            store2.get("beta").unwrap().is_none(),
+            "beta must not exist after rollback"
+        );
 
         let _ = std::fs::remove_file(&path);
     }

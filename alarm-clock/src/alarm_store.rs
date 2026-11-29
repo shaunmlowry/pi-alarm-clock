@@ -13,12 +13,12 @@
 
 use chrono::{DateTime, NaiveTime, TimeZone, Utc};
 use chrono_tz::Tz;
-use rusqlite::{Connection, params};
+use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use tracing::error;
 
 use crate::error::{ConfigError, Result};
-use crate::media::{AudioSource, reconcile_fallback_chain};
+use crate::media::{reconcile_fallback_chain, AudioSource};
 use crate::schedule::Schedule;
 
 // ── Escalation step (slice 2, design D1) ───────────────────────────────────
@@ -495,7 +495,11 @@ impl<'a> CalendarStore<'a> {
         if let Err(e) = tx.execute(
             "INSERT OR REPLACE INTO calendars \
              (google_calendar_id, display_name, role) VALUES (?, ?, ?)",
-            params![cal.google_calendar_id, cal.display_name, cal.role.as_db_str()],
+            params![
+                cal.google_calendar_id,
+                cal.display_name,
+                cal.role.as_db_str()
+            ],
         ) {
             error!(calendar_id = %cal.google_calendar_id, error = %e, "calendar upsert failed; rolling back");
             let _ = tx.rollback();
@@ -596,12 +600,11 @@ fn row_to_alarm(row: &rusqlite::Row<'_>) -> rusqlite::Result<Alarm> {
 /// Compute the next fire time for an alarm strictly after `now`, evaluated in
 /// the alarm's stored IANA timezone (task 3.4 derivation).
 fn compute_next_fire(alarm: &Alarm, now: DateTime<Utc>) -> Result<Option<DateTime<Tz>>> {
-    let tz: Tz = alarm
-        .timezone
-        .parse()
-        .map_err(|e| ConfigError::Database(rusqlite::Error::ToSqlConversionFailure(
+    let tz: Tz = alarm.timezone.parse().map_err(|e| {
+        ConfigError::Database(rusqlite::Error::ToSqlConversionFailure(
             format!("invalid timezone {:?}: {}", alarm.timezone, e).into(),
-        )))?;
+        ))
+    })?;
 
     // `Once` alarm: no rrule, `once_at` is authoritative.
     if alarm.rrule.is_none() {
@@ -648,9 +651,11 @@ fn parse_once_at(s: &str, tz: Tz) -> Result<DateTime<Tz>> {
             return Ok(dt);
         }
     }
-    Err(ConfigError::Database(rusqlite::Error::ToSqlConversionFailure(
-        format!("invalid once_at {:?}: not RFC-3339 or naive local", s).into(),
-    )))
+    Err(ConfigError::Database(
+        rusqlite::Error::ToSqlConversionFailure(
+            format!("invalid once_at {:?}: not RFC-3339 or naive local", s).into(),
+        ),
+    ))
 }
 
 /// Serialize `escalation_steps` to a JSON TEXT column value (`None`/empty → NULL).
@@ -658,11 +663,11 @@ fn serialize_escalation(steps: &Option<Vec<EscalationStep>>) -> Result<Option<St
     match steps {
         None => Ok(None),
         Some(s) if s.is_empty() => Ok(None),
-        Some(s) => serde_json::to_string(s)
-            .map(Some)
-            .map_err(|e| ConfigError::Database(rusqlite::Error::ToSqlConversionFailure(
+        Some(s) => serde_json::to_string(s).map(Some).map_err(|e| {
+            ConfigError::Database(rusqlite::Error::ToSqlConversionFailure(
                 format!("escalation_steps serialize: {e}").into(),
-            ))),
+            ))
+        }),
     }
 }
 
@@ -671,16 +676,18 @@ fn serialize_fallback(chain: &Option<Vec<String>>) -> Result<Option<String>> {
     match chain {
         None => Ok(None),
         Some(s) if s.is_empty() => Ok(None),
-        Some(s) => serde_json::to_string(s)
-            .map(Some)
-            .map_err(|e| ConfigError::Database(rusqlite::Error::ToSqlConversionFailure(
+        Some(s) => serde_json::to_string(s).map(Some).map_err(|e| {
+            ConfigError::Database(rusqlite::Error::ToSqlConversionFailure(
                 format!("fallback_chain serialize: {e}").into(),
-            ))),
+            ))
+        }),
     }
 }
 
 /// Deserialize `escalation_steps` from a JSON TEXT column value.
-fn deserialize_escalation(s: &str) -> std::result::Result<Option<Vec<EscalationStep>>, serde_json::Error> {
+fn deserialize_escalation(
+    s: &str,
+) -> std::result::Result<Option<Vec<EscalationStep>>, serde_json::Error> {
     let v: Vec<EscalationStep> = serde_json::from_str(s)?;
     if v.is_empty() {
         Ok(None)
@@ -771,7 +778,10 @@ mod tests {
         let a = sample_alarm("alarm-1");
         store.upsert(&a).expect("upsert should succeed");
 
-        let got = store.get("alarm-1").expect("get should succeed").expect("row present");
+        let got = store
+            .get("alarm-1")
+            .expect("get should succeed")
+            .expect("row present");
         assert_eq!(got, a, "round-trip must preserve all fields");
 
         cleanup(path);
@@ -824,7 +834,10 @@ mod tests {
         assert!(got.enabled, "enabled should be true again");
 
         // Unknown id → Ok(false), no row created.
-        assert!(!store.set_enabled("nope", true).unwrap(), "unknown id → false");
+        assert!(
+            !store.set_enabled("nope", true).unwrap(),
+            "unknown id → false"
+        );
 
         cleanup(path);
     }
@@ -856,7 +869,9 @@ mod tests {
         let got = store.get("alarm-5").unwrap().unwrap();
         let nf = got.next_fire.expect("next_fire should be populated");
         // Parseable as RFC-3339, in UTC, strictly after now.
-        let dt = DateTime::parse_from_rfc3339(&nf).unwrap().with_timezone(&Utc);
+        let dt = DateTime::parse_from_rfc3339(&nf)
+            .unwrap()
+            .with_timezone(&Utc);
         assert!(dt > now, "next_fire must be in the future");
 
         // Wall-clock in Edmonton should be 07:30 the next day.
@@ -875,8 +890,7 @@ mod tests {
         a.rrule = None;
         // once_at one day in the future, in the alarm's tz.
         let tz: Tz = "America/Edmonton".parse().unwrap();
-        let future = Utc::now().with_timezone(&tz)
-            + chrono::Duration::days(1);
+        let future = Utc::now().with_timezone(&tz) + chrono::Duration::days(1);
         a.once_at = Some(future.format("%Y-%m-%dT%H:%M:%S").to_string());
         store.upsert(&a).unwrap();
 
@@ -922,7 +936,9 @@ mod tests {
         store.upsert(&good).unwrap();
         store.upsert(&bad).unwrap();
 
-        store.recompute_next_fires(Utc::now()).expect("should not abort");
+        store
+            .recompute_next_fires(Utc::now())
+            .expect("should not abort");
 
         let good_got = store.get("alarm-good").unwrap().unwrap();
         assert!(good_got.next_fire.is_some(), "good alarm recomputed");
@@ -976,8 +992,14 @@ mod tests {
         let (path, store) = fresh_store();
         let mut a = sample_alarm("alarm-esc");
         a.escalation_steps = Some(vec![
-            EscalationStep { after_secs: 0, volume: 20 },
-            EscalationStep { after_secs: 60, volume: 80 },
+            EscalationStep {
+                after_secs: 0,
+                volume: 20,
+            },
+            EscalationStep {
+                after_secs: 60,
+                volume: 80,
+            },
         ]);
         a.fallback_chain = Some(vec![
             "spotify:backup1".to_string(),
@@ -1029,9 +1051,18 @@ mod tests {
         let (path, store) = fresh_store();
         let mut a = sample_alarm("alarm-unsorted");
         a.escalation_steps = Some(vec![
-            EscalationStep { after_secs: 60, volume: 80 },
-            EscalationStep { after_secs: 0, volume: 20 },
-            EscalationStep { after_secs: 30, volume: 60 },
+            EscalationStep {
+                after_secs: 60,
+                volume: 80,
+            },
+            EscalationStep {
+                after_secs: 0,
+                volume: 20,
+            },
+            EscalationStep {
+                after_secs: 30,
+                volume: 60,
+            },
         ]);
         store.upsert(&a).unwrap();
 
@@ -1068,10 +1099,14 @@ mod tests {
             .unwrap()
             .map(|r| r.unwrap())
             .collect();
-        assert!(cols.iter().any(|c| c == "escalation_steps"),
-            "escalation_steps column present");
-        assert!(cols.iter().any(|c| c == "fallback_chain"),
-            "fallback_chain column present");
+        assert!(
+            cols.iter().any(|c| c == "escalation_steps"),
+            "escalation_steps column present"
+        );
+        assert!(
+            cols.iter().any(|c| c == "fallback_chain"),
+            "fallback_chain column present"
+        );
 
         cleanup(path);
     }
@@ -1117,10 +1152,14 @@ mod tests {
         // now = Mar 7 midnight MST → next fire should be Mar 7 07:30 MST.
         let before_dst = tz.with_ymd_and_hms(2026, 3, 7, 0, 0, 0).unwrap();
         let now_before = before_dst.with_timezone(&Utc);
-        store.recompute_next_fires(now_before).expect("recompute before DST");
+        store
+            .recompute_next_fires(now_before)
+            .expect("recompute before DST");
 
         let got_before = store.get("dst-e2e-daily").unwrap().unwrap();
-        let nf_before = got_before.next_fire.expect("next_fire populated before DST");
+        let nf_before = got_before
+            .next_fire
+            .expect("next_fire populated before DST");
         let dt_before = DateTime::parse_from_rfc3339(&nf_before)
             .unwrap()
             .with_timezone(&tz);
@@ -1139,7 +1178,9 @@ mod tests {
         // now = Mar 8 at 04:00 MDT (after the boundary at 03:00, before alarm)
         let after_dst = tz.with_ymd_and_hms(2026, 3, 8, 4, 0, 0).unwrap();
         let now_after = after_dst.with_timezone(&Utc);
-        store.recompute_next_fires(now_after).expect("recompute after DST");
+        store
+            .recompute_next_fires(now_after)
+            .expect("recompute after DST");
 
         let got_after = store.get("dst-e2e-daily").unwrap().unwrap();
         let nf_after = got_after.next_fire.expect("next_fire populated after DST");
@@ -1252,7 +1293,10 @@ mod tests {
         // List returns both, ordered by id.
         let all = store.list().unwrap();
         assert_eq!(all.len(), 2);
-        assert_eq!(all[0].google_calendar_id, "en.canadian#holiday@group.v.calendar.google.com");
+        assert_eq!(
+            all[0].google_calendar_id,
+            "en.canadian#holiday@group.v.calendar.google.com"
+        );
         assert_eq!(all[0].role, CalendarRole::Holiday);
         assert_eq!(all[1].google_calendar_id, "primary");
         assert_eq!(all[1].role, CalendarRole::Agenda);
@@ -1278,8 +1322,14 @@ mod tests {
         assert_eq!(updated.role, CalendarRole::Holiday);
 
         // Delete removes the row; returns true when present, false when not.
-        assert!(store.delete("primary").unwrap(), "delete existing returns true");
-        assert!(!store.delete("primary").unwrap(), "delete missing returns false");
+        assert!(
+            store.delete("primary").unwrap(),
+            "delete existing returns true"
+        );
+        assert!(
+            !store.delete("primary").unwrap(),
+            "delete missing returns false"
+        );
         assert_eq!(store.list().unwrap().len(), 1);
 
         let _ = std::fs::remove_file(&path);

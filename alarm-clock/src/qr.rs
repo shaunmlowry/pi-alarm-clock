@@ -6,7 +6,7 @@
 //! configurable scale with a quiet zone, so it scans reliably on the Pi's
 //! display. The `user_code` is shown separately for the user to type in.
 
-use slint::{Image, SharedPixelBuffer, Rgb8Pixel};
+use slint::{Image, Rgb8Pixel, SharedPixelBuffer};
 
 /// Render *text* as a QR code into a [`slint::Image`] at *scale* px per module
 /// with a 4-module quiet zone (the standard). Returns `None` if the input is
@@ -31,7 +31,11 @@ pub fn render_qr_image_scaled(text: &str, scale: usize) -> Option<Image> {
     let pixels = buf.make_mut_slice();
     // Start white.
     for px in pixels.iter_mut() {
-        *px = Rgb8Pixel { r: 255, g: 255, b: 255 };
+        *px = Rgb8Pixel {
+            r: 255,
+            g: 255,
+            b: 255,
+        };
     }
 
     let mut set = |x: usize, y: usize, p: Rgb8Pixel| {
@@ -41,7 +45,11 @@ pub fn render_qr_image_scaled(text: &str, scale: usize) -> Option<Image> {
     };
 
     let dark = Rgb8Pixel { r: 0, g: 0, b: 0 };
-    let light = Rgb8Pixel { r: 255, g: 255, b: 255 };
+    let light = Rgb8Pixel {
+        r: 255,
+        g: 255,
+        b: 255,
+    };
 
     for my in 0..modules {
         for mx in 0..modules {
@@ -67,12 +75,17 @@ mod tests {
     /// side length (modules + 2*quiet zone, scaled).
     #[test]
     fn render_short_url() {
-        let img = render_qr_image("https://www.google.com/device?user_code=ABC-WXYZ").expect("render");
+        let img =
+            render_qr_image("https://www.google.com/device?user_code=ABC-WXYZ").expect("render");
         let sz = img.size();
         // A QR for ~45 chars is version ~3-4 (~29-33 modules). At scale 6 with
         // a 4-module quiet zone: (33 + 8) * 6 = 246. Allow slack: just assert
         // a sensible bounded size and square aspect.
-        assert!(sz.width > 100 && sz.width < 4096, "width {} out of range", sz.width);
+        assert!(
+            sz.width > 100 && sz.width < 4096,
+            "width {} out of range",
+            sz.width
+        );
         assert_eq!(sz.width, sz.height, "QR should be square");
     }
 

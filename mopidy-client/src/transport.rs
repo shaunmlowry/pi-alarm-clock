@@ -12,9 +12,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot};
-use tokio_tungstenite::{
-    MaybeTlsStream, tungstenite::Message, WebSocketStream,
-};
+use tokio_tungstenite::{tungstenite::Message, MaybeTlsStream, WebSocketStream};
 use tracing::{debug, error, info, warn};
 
 // ── JSON-RPC 2.0 types ───────────────────────────────────────────────────────
@@ -233,18 +231,20 @@ pub fn parse_mopidy_event(msg: &JsonRpcMessage) -> Option<MopidyEvent> {
 
     match method.as_str() {
         // Playback state notifications emitted by mopidy/core.
-        "core.playbackstate.changes"
-        | "playback_state_changed"
-        | "core.playback.stateChanged" => Some(MopidyEvent::PlaybackStateChanged),
+        "core.playbackstate.changes" | "playback_state_changed" | "core.playback.stateChanged" => {
+            Some(MopidyEvent::PlaybackStateChanged)
+        }
 
         // Tracklist modification notifications.
-        "core.tracklist.changes"
-        | "tracklist_changed"
-        | "core.tracklist.changed" => Some(MopidyEvent::TracklistChanged),
+        "core.tracklist.changes" | "tracklist_changed" | "core.tracklist.changed" => {
+            Some(MopidyEvent::TracklistChanged)
+        }
 
         // Everything else — forward with the raw method name for later
         // slices to handle.
-        other => Some(MopidyEvent::Other { method: other.to_string() }),
+        other => Some(MopidyEvent::Other {
+            method: other.to_string(),
+        }),
     }
 }
 
@@ -259,7 +259,8 @@ pub(crate) enum ClientCmd {
 
 /// Tracks pending oneshot senders so that typed call wrappers can await
 /// the matched reply by request ID.
-type PendingReplies = Arc<Mutex<HashMap<RequestId, oneshot::Sender<Result<JsonRpcMessage, TransportError>>>>>;
+type PendingReplies =
+    Arc<Mutex<HashMap<RequestId, oneshot::Sender<Result<JsonRpcMessage, TransportError>>>>>;
 
 /// Shared, mutable connection state that all typed-call wrappers can check
 /// before dispatching (task 4.4).
@@ -360,12 +361,18 @@ impl MopidyWsClient {
         method: impl Into<String>,
         params: Option<Value>,
     ) -> Result<JsonRpcMessage, TransportError> {
-        let request_id = self.id_counter.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        let request_id = self
+            .id_counter
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
 
         // Register an oneshot receiver for this specific ID.
         let (reply_tx, reply_rx) = oneshot::channel();
         {
-            let mut map = self.pending_replies.lock().map_err(|_| TransportError::ChannelClosed)?;
+            let mut map = self
+                .pending_replies
+                .lock()
+                .map_err(|_| TransportError::ChannelClosed)?;
             map.insert(request_id, reply_tx);
         }
 
@@ -530,9 +537,7 @@ pub(crate) fn coerce_params(params: Option<Value>) -> Value {
 }
 
 /// Establish a TCP + WebSocket connection to the given URL.
-async fn connect_ws(
-    url: &str,
-) -> Result<WebSocketStream<MopidyStream>, TransportError> {
+async fn connect_ws(url: &str) -> Result<WebSocketStream<MopidyStream>, TransportError> {
     let (stream, _response) = tokio_tungstenite::connect_async(url)
         .await
         .map_err(TransportError::Tungstenite)?;
@@ -661,17 +666,26 @@ mod tests {
 
     #[test]
     fn normalize_bare_tracklist_method() {
-        assert_eq!(normalize_method("tracklist.add".into()), "core.tracklist.add");
+        assert_eq!(
+            normalize_method("tracklist.add".into()),
+            "core.tracklist.add"
+        );
     }
 
     #[test]
     fn normalize_bare_playback_method() {
-        assert_eq!(normalize_method("playback.play".into()), "core.playback.play");
+        assert_eq!(
+            normalize_method("playback.play".into()),
+            "core.playback.play"
+        );
     }
 
     #[test]
     fn normalize_passes_through_core_prefixed() {
-        assert_eq!(normalize_method("core.get_version".into()), "core.get_version");
+        assert_eq!(
+            normalize_method("core.get_version".into()),
+            "core.get_version"
+        );
         assert_eq!(
             normalize_method("core.library.browse".into()),
             "core.library.browse"
@@ -682,7 +696,10 @@ mod tests {
     fn normalize_single_segment_method() {
         // `get_uri_schemes` → `core.get_uri_schemes` (defensive: even a
         // method with no dot gets the prefix).
-        assert_eq!(normalize_method("get_uri_schemes".into()), "core.get_uri_schemes");
+        assert_eq!(
+            normalize_method("get_uri_schemes".into()),
+            "core.get_uri_schemes"
+        );
     }
 
     // ── params normalization (Mopidy rejects "params": null) ───────────
@@ -740,7 +757,8 @@ mod tests {
 
         match msg {
             Message::Text(ref t) => {
-                let parsed: serde_json::Value = serde_json::from_str(t).expect("parse text as JSON");
+                let parsed: serde_json::Value =
+                    serde_json::from_str(t).expect("parse text as JSON");
                 assert_eq!(parsed["jsonrpc"], "2.0");
                 assert_eq!(parsed["id"], 1);
             }
@@ -779,7 +797,10 @@ mod tests {
         let parsed = JsonRpcMessage::from_message(msg).expect("parse event");
 
         assert!(parsed.method.is_some());
-        assert_eq!(parsed.method, Some("core.playbackstate.changes".to_string()));
+        assert_eq!(
+            parsed.method,
+            Some("core.playbackstate.changes".to_string())
+        );
         assert!(parsed.is_event());
     }
 
@@ -812,16 +833,34 @@ mod tests {
             ..BackoffPolicy::default()
         };
 
-        assert_eq!(deterministic.jitter_delay(0), std::time::Duration::from_millis(500));
-        assert_eq!(deterministic.jitter_delay(1), std::time::Duration::from_millis(1_000));
-        assert_eq!(deterministic.jitter_delay(2), std::time::Duration::from_millis(2_000));
-        assert_eq!(deterministic.jitter_delay(3), std::time::Duration::from_secs(4));
+        assert_eq!(
+            deterministic.jitter_delay(0),
+            std::time::Duration::from_millis(500)
+        );
+        assert_eq!(
+            deterministic.jitter_delay(1),
+            std::time::Duration::from_millis(1_000)
+        );
+        assert_eq!(
+            deterministic.jitter_delay(2),
+            std::time::Duration::from_millis(2_000)
+        );
+        assert_eq!(
+            deterministic.jitter_delay(3),
+            std::time::Duration::from_secs(4)
+        );
 
         // Cap at ~30 s: attempt 7 = 500 * 2^7 = 64 000 ms → capped to 30 000 ms
-        assert_eq!(deterministic.jitter_delay(7), std::time::Duration::from_secs(30));
+        assert_eq!(
+            deterministic.jitter_delay(7),
+            std::time::Duration::from_secs(30)
+        );
 
         // Higher attempts also stay at cap.
-        assert_eq!(deterministic.jitter_delay(20), std::time::Duration::from_secs(30));
+        assert_eq!(
+            deterministic.jitter_delay(20),
+            std::time::Duration::from_secs(30)
+        );
     }
 
     /// Jitter is bounded ± 20 % of the computed delay for every attempt tested.
@@ -944,11 +983,8 @@ mod tests {
     /// structure (without needing a live WebSocket).
     #[test]
     fn roundtrip_serialize_parse_request() {
-        let req = JsonRpcRequest::call_with_params(
-            "core.get_version",
-            42,
-            serde_json::json!([1, 2]),
-        );
+        let req =
+            JsonRpcRequest::call_with_params("core.get_version", 42, serde_json::json!([1, 2]));
         let json_val = serde_json::to_value(&req).unwrap();
 
         // Serialize to bytes (what would go on the wire).
@@ -965,7 +1001,8 @@ mod tests {
     fn transport_error_carries_source() {
         use std::error::Error;
 
-        let io_err = TransportError::Io(std::io::Error::new(std::io::ErrorKind::Other, "no socket"));
+        let io_err =
+            TransportError::Io(std::io::Error::new(std::io::ErrorKind::Other, "no socket"));
         assert!(io_err.source().is_some());
 
         let _parse_err = TransportError::Parse("bad json".into());
@@ -994,7 +1031,10 @@ mod tests {
             result: None,
             error: None,
         };
-        assert!(matches!(parse_mopidy_event(&event_msg2), Some(MopidyEvent::PlaybackStateChanged)));
+        assert!(matches!(
+            parse_mopidy_event(&event_msg2),
+            Some(MopidyEvent::PlaybackStateChanged)
+        ));
 
         // Also match the camelCase variant.
         let event_msg3 = JsonRpcMessage {
@@ -1004,7 +1044,10 @@ mod tests {
             result: None,
             error: None,
         };
-        assert!(matches!(parse_mopidy_event(&event_msg3), Some(MopidyEvent::PlaybackStateChanged)));
+        assert!(matches!(
+            parse_mopidy_event(&event_msg3),
+            Some(MopidyEvent::PlaybackStateChanged)
+        ));
     }
 
     /// `parse_mopidy_event` maps tracklist methods to TracklistChanged.
@@ -1024,8 +1067,12 @@ mod tests {
                 error: None,
             };
             assert!(
-                matches!(parse_mopidy_event(&msg), Some(MopidyEvent::TracklistChanged)),
-                "method '{}' should parse to TracklistChanged", method
+                matches!(
+                    parse_mopidy_event(&msg),
+                    Some(MopidyEvent::TracklistChanged)
+                ),
+                "method '{}' should parse to TracklistChanged",
+                method
             );
         }
     }
@@ -1068,7 +1115,9 @@ mod tests {
         let e2 = MopidyEvent::TracklistChanged;
         let _e2_copy = e2.clone();
 
-        let e3 = MopidyEvent::Other { method: "test".into() };
+        let e3 = MopidyEvent::Other {
+            method: "test".into(),
+        };
         let _e3_copy = e3.clone();
     }
 }

@@ -51,24 +51,20 @@ impl TlsCert {
 
     /// Like [`Self::ensure`] but allows the LAN IP to be baked into the cert's
     /// SANs at first-boot generation (see its doc comment for why).
-    pub fn ensure_with_lan_ip(
-        data_dir: &Path,
-        lan_ip: Option<&str>,
-    ) -> Result<Self, String> {
+    pub fn ensure_with_lan_ip(data_dir: &Path, lan_ip: Option<&str>) -> Result<Self, String> {
         let cert_path = Self::cert_path(data_dir);
         let key_path = Self::key_path(data_dir);
 
         if cert_path.exists() && key_path.exists() {
-            let cert_pem = fs::read(&cert_path)
-                .map_err(|e| format!("failed to read TLS cert: {e}"))?;
-            let key_pem = fs::read(&key_path)
-                .map_err(|e| format!("failed to read TLS key: {e}"))?;
+            let cert_pem =
+                fs::read(&cert_path).map_err(|e| format!("failed to read TLS cert: {e}"))?;
+            let key_pem =
+                fs::read(&key_path).map_err(|e| format!("failed to read TLS key: {e}"))?;
             return Ok(Self { cert_pem, key_pem });
         }
 
         let tls_dir = Self::tls_dir(data_dir);
-        fs::create_dir_all(&tls_dir)
-            .map_err(|e| format!("failed to create tls dir: {e}"))?;
+        fs::create_dir_all(&tls_dir).map_err(|e| format!("failed to create tls dir: {e}"))?;
 
         let mut params = CertificateParams::new(vec![
             "pialarm.local".to_string(),
@@ -76,9 +72,10 @@ impl TlsCert {
             "127.0.0.1".to_string(),
         ]);
         if let Some(ip) = lan_ip {
-            params.subject_alt_names.push(rcgen::SanType::IpAddress(ip.parse().map_err(
-                |e| format!("invalid LAN IP for cert SAN: {e}"),
-            )?));
+            params.subject_alt_names.push(rcgen::SanType::IpAddress(
+                ip.parse()
+                    .map_err(|e| format!("invalid LAN IP for cert SAN: {e}"))?,
+            ));
         }
         params.distinguished_name.push(
             rcgen::DnType::CommonName,
@@ -97,9 +94,7 @@ impl TlsCert {
             .serialize_pem()
             .map_err(|e| format!("failed to serialize cert: {e}"))?
             .into_bytes();
-        let key_pem = cert
-            .serialize_private_key_pem()
-            .into_bytes();
+        let key_pem = cert.serialize_private_key_pem().into_bytes();
 
         write_file_0600(&cert_path, &cert_pem)
             .map_err(|e| format!("failed to write TLS cert: {e}"))?;
@@ -197,9 +192,17 @@ mod tests {
         assert!(TlsCert::cert_path(&dir).exists());
         assert!(TlsCert::key_path(&dir).exists());
 
-        let mode = fs::metadata(TlsCert::cert_path(&dir)).unwrap().permissions().mode() & 0o777;
+        let mode = fs::metadata(TlsCert::cert_path(&dir))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
         assert_eq!(mode, 0o600, "cert must be mode 0600");
-        let mode = fs::metadata(TlsCert::key_path(&dir)).unwrap().permissions().mode() & 0o777;
+        let mode = fs::metadata(TlsCert::key_path(&dir))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
         assert_eq!(mode, 0o600, "key must be mode 0600");
 
         let _ = fs::remove_dir_all(&dir);
@@ -243,7 +246,9 @@ mod tests {
             .pop()
             .expect("at least one cert");
         assert!(
-            der.as_ref().windows(4).any(|w| w == [0x0a, 0x00, 0x01, 0x3d]),
+            der.as_ref()
+                .windows(4)
+                .any(|w| w == [0x0a, 0x00, 0x01, 0x3d]),
             "LAN IP 10.0.1.61 should be in cert SANs"
         );
         let _ = fs::remove_dir_all(&dir);

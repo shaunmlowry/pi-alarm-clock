@@ -200,12 +200,14 @@ pub async fn request_device_code(
         .await
         .map_err(|e| format!("device-code request: {e}"))?;
     let status = resp.status();
-    let body = resp.text().await.map_err(|e| format!("device-code body: {e}"))?;
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| format!("device-code body: {e}"))?;
     if !status.is_success() {
         return Err(format!("device-code {status}: {body}"));
     }
-    serde_json::from_str::<DeviceCode>(&body)
-        .map_err(|e| format!("device-code parse: {e}"))
+    serde_json::from_str::<DeviceCode>(&body).map_err(|e| format!("device-code parse: {e}"))
 }
 
 /// Poll the token endpoint once (async). Returns the raw `(status, body)` for
@@ -249,8 +251,8 @@ pub async fn pair_device_flow(
     let device = request_device_code(client, device_url, client_id).await?;
     info!(user_code = %device.user_code, "device-flow pairing started");
     let mut interval = device.interval.max(5);
-    let deadline = std::time::Instant::now()
-        + std::time::Duration::from_secs(device.expires_in.max(60));
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_secs(device.expires_in.max(60));
 
     let device_code = device.device_code.clone();
     let result = run_poll_state_machine(interval, |_| {
@@ -265,14 +267,8 @@ pub async fn pair_device_flow(
         if std::time::Instant::now() >= deadline {
             return Err("device code expired".to_string());
         }
-        let (status, body) = poll_token_once(
-            client,
-            token_url,
-            client_id,
-            client_secret,
-            &device_code,
-        )
-        .await?;
+        let (status, body) =
+            poll_token_once(client, token_url, client_id, client_secret, &device_code).await?;
         match classify_poll(status, &body) {
             PollResponse::Pending => {
                 tokio::time::sleep(std::time::Duration::from_secs(interval)).await;
@@ -360,18 +356,24 @@ impl CalendarClient {
             .await
             .map_err(|e| RefreshError::Network(e.to_string()))?;
         let status = resp.status();
-        let body = resp.text().await.map_err(|e| RefreshError::Network(e.to_string()))?;
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| RefreshError::Network(e.to_string()))?;
         if status == reqwest::StatusCode::UNAUTHORIZED {
             return Err(RefreshError::Unauthorized(body));
         }
         if !status.is_success() {
             return Err(RefreshError::Other(format!("{status}: {body}")));
         }
-        let tr: TokenResponse = serde_json::from_str(&body)
-            .map_err(|e| RefreshError::Other(format!("parse: {e}")))?;
+        let tr: TokenResponse =
+            serde_json::from_str(&body).map_err(|e| RefreshError::Other(format!("parse: {e}")))?;
         let expires_in = tr.expires_in.unwrap_or(3600);
         let expires_at = Utc::now() + chrono::Duration::seconds(expires_in as i64);
-        let tok = AccessToken { token: tr.access_token.clone(), expires_at };
+        let tok = AccessToken {
+            token: tr.access_token.clone(),
+            expires_at,
+        };
         *self.access.lock().await = Some(tok);
         Ok(tr.access_token)
     }
@@ -411,10 +413,16 @@ impl CalendarClient {
         let status = resp.status();
         if status == reqwest::StatusCode::UNAUTHORIZED {
             // Token expired — refresh once and retry (boxed to permit async recursion).
-            let token = self.refresh_access_token().await.map_err(ApiError::Refresh)?;
+            let token = self
+                .refresh_access_token()
+                .await
+                .map_err(ApiError::Refresh)?;
             return Box::pin(self.get_calendar_list(url, &token)).await;
         }
-        let body = resp.text().await.map_err(|e| ApiError::Network(e.to_string()))?;
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| ApiError::Network(e.to_string()))?;
         if !status.is_success() {
             return Err(ApiError::Other(format!("{status}: {body}")));
         }
@@ -457,10 +465,16 @@ impl CalendarClient {
             .map_err(|e| ApiError::Network(e.to_string()))?;
         let status = resp.status();
         if status == reqwest::StatusCode::UNAUTHORIZED {
-            let token = self.refresh_access_token().await.map_err(ApiError::Refresh)?;
+            let token = self
+                .refresh_access_token()
+                .await
+                .map_err(ApiError::Refresh)?;
             return Box::pin(self.get_events(url, &token, time_min, time_max)).await;
         }
-        let body = resp.text().await.map_err(|e| ApiError::Network(e.to_string()))?;
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| ApiError::Network(e.to_string()))?;
         if !status.is_success() {
             return Err(ApiError::Other(format!("{status}: {body}")));
         }
@@ -567,10 +581,7 @@ struct EventTimeJson {
 /// Parse the `/calendars/{id}/events` response into [`CalendarEvent`]s.
 pub fn parse_events(body: &str) -> Result<Vec<CalendarEvent>, String> {
     let ej: EventsJson = serde_json::from_str(body).map_err(|e| format!("events parse: {e}"))?;
-    ej.items
-        .into_iter()
-        .map(event_json_to_event)
-        .collect()
+    ej.items.into_iter().map(event_json_to_event).collect()
 }
 
 fn event_json_to_event(e: EventJson) -> Result<CalendarEvent, String> {
@@ -620,8 +631,7 @@ fn event_json_to_event(e: EventJson) -> Result<CalendarEvent, String> {
 }
 
 fn parse_date_at_midnight(s: &str) -> Result<DateTime<Utc>, String> {
-    let nd = NaiveDate::parse_from_str(s, "%Y-%m-%d")
-        .map_err(|e| format!("date parse: {e}"))?;
+    let nd = NaiveDate::parse_from_str(s, "%Y-%m-%d").map_err(|e| format!("date parse: {e}"))?;
     Ok(NaiveDateTime::from(nd).and_utc())
 }
 
@@ -672,10 +682,7 @@ impl HolidayStore {
     /// Build the holiday set from a slice of events: every all-day event's
     /// start date (design D3 — all-day personal events are holidays too).
     pub fn from_events(events: &[CalendarEvent]) -> HashSet<NaiveDate> {
-        events
-            .iter()
-            .filter_map(|e| e.all_day_date())
-            .collect()
+        events.iter().filter_map(|e| e.all_day_date()).collect()
     }
 }
 
@@ -733,10 +740,7 @@ impl AgendaStore {
         // ones but retaining some past (dimmed) context when there's room.
         if items.len() > AGENDA_CAP {
             // Find the split index of first upcoming.
-            let first_upcoming = items
-                .iter()
-                .position(|i| !i.past)
-                .unwrap_or(items.len());
+            let first_upcoming = items.iter().position(|i| !i.past).unwrap_or(items.len());
             // Keep the most recent past (up to remaining slots) + upcoming.
             let mut kept: Vec<AgendaItem> = Vec::new();
             let past = &items[..first_upcoming];
@@ -809,7 +813,10 @@ pub async fn fetch_calendar_events(
                 ApiError::Refresh(RefreshError::Unauthorized(body)) => {
                     format!("unauthorized: {body}")
                 }
-                other => format!("calendar fetch error for {}: {other:?}", cal.google_calendar_id),
+                other => format!(
+                    "calendar fetch error for {}: {other:?}",
+                    cal.google_calendar_id
+                ),
             })?;
         match cal.role {
             CalendarRole::Holiday => {
@@ -872,7 +879,10 @@ mod tests {
         let events = parse_events(body).expect("parse");
         let e = &events[0];
         assert!(e.all_day);
-        assert_eq!(e.all_day_date(), Some(NaiveDate::from_ymd_opt(2026, 7, 1).unwrap()));
+        assert_eq!(
+            e.all_day_date(),
+            Some(NaiveDate::from_ymd_opt(2026, 7, 1).unwrap())
+        );
     }
 
     /// Scenario: a recurring daily standup, expanded by Google
@@ -949,7 +959,10 @@ mod tests {
         let replies = vec![
             (428u16, r#"{"error":"slow_down"}"#.to_string()),
             (428u16, r#"{"error":"authorization_pending"}"#.to_string()),
-            (200u16, r#"{"access_token":"AT","refresh_token":"RT","expires_in":3600}"#.to_string()),
+            (
+                200u16,
+                r#"{"access_token":"AT","refresh_token":"RT","expires_in":3600}"#.to_string(),
+            ),
         ];
         let mut seen_intervals = Vec::new();
         let mut i = 0;
@@ -968,9 +981,8 @@ mod tests {
     /// Scenario: access_denied surfaces as an error.
     #[test]
     fn poll_state_machine_access_denied() {
-        let result = run_poll_state_machine(5, |_| {
-            (400u16, r#"{"error":"access_denied"}"#.to_string())
-        });
+        let result =
+            run_poll_state_machine(5, |_| (400u16, r#"{"error":"access_denied"}"#.to_string()));
         assert_eq!(result, Err("access_denied".to_string()));
     }
 
@@ -978,7 +990,10 @@ mod tests {
     #[test]
     fn poll_state_machine_missing_refresh_token() {
         let result = run_poll_state_machine(5, |_| {
-            (200u16, r#"{"access_token":"AT","expires_in":3600}"#.to_string())
+            (
+                200u16,
+                r#"{"access_token":"AT","expires_in":3600}"#.to_string(),
+            )
         });
         assert!(result.is_err());
     }
@@ -995,7 +1010,10 @@ mod tests {
             PollResponse::SlowDown
         );
         assert_eq!(
-            classify_poll(200, r#"{"access_token":"AT","refresh_token":"RT","expires_in":3600}"#),
+            classify_poll(
+                200,
+                r#"{"access_token":"AT","refresh_token":"RT","expires_in":3600}"#
+            ),
             PollResponse::AccessToken {
                 access_token: "AT".to_string(),
                 refresh_token: Some("RT".to_string()),

@@ -288,16 +288,14 @@ impl Config {
             match std::fs::read_to_string(path) {
                 Ok(contents) => match toml::from_str::<toml::Table>(&contents) {
                     Ok(table) => merge_tables(&mut merged, table),
-                    Err(err) => eprintln!(
-                        "config: failed to parse {path}: {err}; skipping this layer"
-                    ),
+                    Err(err) => {
+                        eprintln!("config: failed to parse {path}: {err}; skipping this layer")
+                    }
                 },
                 Err(err) => {
                     // Missing file is not an error: the layer is optional.
                     if err.kind() != std::io::ErrorKind::NotFound {
-                        eprintln!(
-                            "config: failed to read {path}: {err}; skipping this layer"
-                        );
+                        eprintln!("config: failed to read {path}: {err}; skipping this layer");
                     }
                 }
             }
@@ -310,7 +308,9 @@ impl Config {
         let merged_str = match toml::to_string(&toml::Value::Table(merged)) {
             Ok(s) => s,
             Err(err) => {
-                eprintln!("config: failed to re-serialize merged config: {err}; using compiled defaults");
+                eprintln!(
+                    "config: failed to re-serialize merged config: {err}; using compiled defaults"
+                );
                 return Config::default();
             }
         };
@@ -486,7 +486,10 @@ data_dir = \"/var/lib/alarm-clock\"
         .expect("write tmp config");
 
         let cfg = Config::load_from_path(path.to_str().unwrap());
-        assert_eq!(cfg.weather.pirateweather_api_key.as_deref(), Some("secret-test-key"));
+        assert_eq!(
+            cfg.weather.pirateweather_api_key.as_deref(),
+            Some("secret-test-key")
+        );
         // Untouched fields keep defaults.
         assert_eq!(cfg.weather.city, DEFAULT_WEATHER_CITY);
         assert!(cfg.weather.lat.is_none());
@@ -549,13 +552,17 @@ data_dir = \"/var/lib/alarm-clock\"
         )
         .expect("write local");
 
-        let cfg = Config::load_layered(&[base_path.to_str().unwrap(), local_path.to_str().unwrap()]);
+        let cfg =
+            Config::load_layered(&[base_path.to_str().unwrap(), local_path.to_str().unwrap()]);
         // Base values preserved.
         assert_eq!(cfg.weather.city, "Edmonton");
         assert_eq!(cfg.weather.lat, Some(53.53));
         assert_eq!(cfg.weather.lon, Some(-113.5));
         // Overlay value applied.
-        assert_eq!(cfg.weather.pirateweather_api_key.as_deref(), Some("override-key"));
+        assert_eq!(
+            cfg.weather.pirateweather_api_key.as_deref(),
+            Some("override-key")
+        );
 
         let _ = std::fs::remove_file(&base_path);
         let _ = std::fs::remove_file(&local_path);
@@ -571,7 +578,8 @@ data_dir = \"/var/lib/alarm-clock\"
         std::fs::write(&base_path, "log_level = \"info\"\n").expect("write base");
         std::fs::write(&local_path, "log_level = \"debug\"\n").expect("write local");
 
-        let cfg = Config::load_layered(&[base_path.to_str().unwrap(), local_path.to_str().unwrap()]);
+        let cfg =
+            Config::load_layered(&[base_path.to_str().unwrap(), local_path.to_str().unwrap()]);
         assert_eq!(cfg.log_level, "debug");
 
         let _ = std::fs::remove_file(&base_path);

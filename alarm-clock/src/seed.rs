@@ -20,7 +20,7 @@ use serde::Deserialize;
 
 use crate::alarm_store::{Alarm, AlarmStore};
 use crate::error::{ConfigError, Result};
-use crate::schedule::{Preset, preset_to_rrule};
+use crate::schedule::{preset_to_rrule, Preset};
 
 /// Path to the dev `alarms.toml` consumed at boot in development builds.
 ///
@@ -80,7 +80,7 @@ struct SeedAlarm {
     once_at: Option<String>,
     /// Per-alarm snooze duration in minutes (default 10).
     /// 0 = snooze disabled for this alarm.
-    #[serde(default = "default_snooze_minutes")] 
+    #[serde(default = "default_snooze_minutes")]
     snooze_minutes: i64,
     /// Maximum number of snoozes allowed per alarm episode (default 3).
     /// 0 = snooze disabled entirely; reached cap hides Snooze button.
@@ -142,10 +142,8 @@ fn parse_preset(preset: &str, days: &[String]) -> Result<Preset> {
         "Weekdays" => Ok(Preset::Weekdays),
         "Weekends" => Ok(Preset::Weekends),
         "Specific-days" => {
-            let weekdays: Vec<chrono::Weekday> = days
-                .iter()
-                .map(|d| parse_byday(d))
-                .collect::<Result<_>>()?;
+            let weekdays: Vec<chrono::Weekday> =
+                days.iter().map(|d| parse_byday(d)).collect::<Result<_>>()?;
             if weekdays.is_empty() {
                 return Err(ConfigError::Seed(format!(
                     "preset `Specific-days` requires at least one entry in `days`"
@@ -228,15 +226,12 @@ pub fn seed_alarms_from_path(store: &AlarmStore, path: &str) -> Result<()> {
             return Ok(());
         }
         Err(err) => {
-            return Err(ConfigError::Seed(format!(
-                "failed to read {path}: {err}"
-            )));
+            return Err(ConfigError::Seed(format!("failed to read {path}: {err}")));
         }
     };
 
-    let seed: SeedFile = toml::from_str(&contents).map_err(|e| {
-        ConfigError::Seed(format!("failed to parse {path} as alarms.toml: {e}"))
-    })?;
+    let seed: SeedFile = toml::from_str(&contents)
+        .map_err(|e| ConfigError::Seed(format!("failed to parse {path} as alarms.toml: {e}")))?;
 
     let total = seed.alarms.len();
     let mut upserted = 0usize;
@@ -390,10 +385,7 @@ max_volume = 50
         }
 
         let got = store.get("mo-fr").unwrap().unwrap();
-        assert_eq!(
-            got.rrule.as_deref(),
-            Some("FREQ=WEEKLY;BYDAY=MO,FR"),
-        );
+        assert_eq!(got.rrule.as_deref(), Some("FREQ=WEEKLY;BYDAY=MO,FR"),);
 
         cleanup(path);
     }
@@ -537,10 +529,13 @@ fallback_chain = ["spotify:track:backup1", "file:///beep.mp3"]
         let got = store.get("escalating").unwrap().unwrap();
         assert_eq!(got.escalation_steps.as_ref().unwrap().len(), 2);
         assert_eq!(got.escalation_steps.as_ref().unwrap()[0].volume, 20);
-        assert_eq!(got.fallback_chain.as_ref().unwrap(), &vec![
-            "spotify:track:backup1".to_string(),
-            "file:///beep.mp3".to_string(),
-        ]);
+        assert_eq!(
+            got.fallback_chain.as_ref().unwrap(),
+            &vec![
+                "spotify:track:backup1".to_string(),
+                "file:///beep.mp3".to_string(),
+            ]
+        );
 
         cleanup(path);
     }

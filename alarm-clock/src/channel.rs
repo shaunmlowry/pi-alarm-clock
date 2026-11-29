@@ -307,15 +307,16 @@ mod tests {
         let _r2 = Reply::CallResult(Value::String("3.0".into()));
         let _r3 = Reply::ShutdownRequested;
         // Task 4.3: MopidyConnectionState variant
-        let _r4 =
-            Reply::MopidyConnectionState(mopidy_client::MopidyConnectionState::Connected);
+        let _r4 = Reply::MopidyConnectionState(mopidy_client::MopidyConnectionState::Connected);
     }
 
     #[test]
     fn mopidy_event_variants_compile() {
         let e1 = MopidyEvent::PlaybackStateChanged;
         let _e2 = MopidyEvent::TracklistChanged;
-        let _e3 = MopidyEvent::Other { method: "test".into() };
+        let _e3 = MopidyEvent::Other {
+            method: "test".into(),
+        };
 
         // Clone (needed for try_send to retain ownership on failure)
         let _cloned = e1.clone();
@@ -393,4 +394,3 @@ mod tests {
         evtx.try_send_drop_oldest(MopidyEvent::PlaybackStateChanged);
     }
 }
-

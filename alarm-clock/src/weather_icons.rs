@@ -62,17 +62,32 @@ fn svg_sources() -> &'static HashMap<&'static str, &'static str> {
         let mut m = HashMap::new();
         m.insert("clear-day", include_str!("../assets/weather/clear-day.svg"));
         m.insert("cloudy", include_str!("../assets/weather/cloudy.svg"));
-        m.insert("overcast-day", include_str!("../assets/weather/overcast-day.svg"));
-        m.insert("partly-cloudy-day", include_str!("../assets/weather/partly-cloudy-day.svg"));
+        m.insert(
+            "overcast-day",
+            include_str!("../assets/weather/overcast-day.svg"),
+        );
+        m.insert(
+            "partly-cloudy-day",
+            include_str!("../assets/weather/partly-cloudy-day.svg"),
+        );
         m.insert("fog-day", include_str!("../assets/weather/fog-day.svg"));
         m.insert("drizzle", include_str!("../assets/weather/drizzle.svg"));
         m.insert("rain", include_str!("../assets/weather/rain.svg"));
         m.insert("snow", include_str!("../assets/weather/snow.svg"));
-        m.insert("thunderstorms", include_str!("../assets/weather/thunderstorms.svg"));
+        m.insert(
+            "thunderstorms",
+            include_str!("../assets/weather/thunderstorms.svg"),
+        );
         m.insert("mist", include_str!("../assets/weather/mist.svg"));
         m.insert("hail", include_str!("../assets/weather/hail.svg"));
-        m.insert("overcast-day-rain", include_str!("../assets/weather/overcast-day-rain.svg"));
-        m.insert("overcast-day-snow", include_str!("../assets/weather/overcast-day-snow.svg"));
+        m.insert(
+            "overcast-day-rain",
+            include_str!("../assets/weather/overcast-day-rain.svg"),
+        );
+        m.insert(
+            "overcast-day-snow",
+            include_str!("../assets/weather/overcast-day-snow.svg"),
+        );
         m
     })
 }
@@ -100,7 +115,8 @@ fn extract_animation(svg: &str) -> (String, Animation) {
     let (transform_type, transform_values, dur_s, begin_s) = parse_animate_transform(svg);
 
     // Parse animate (opacity): values, keyTimes, dur, begin.
-    let (opacity_values, opacity_key_times, opacity_dur, opacity_begin) = parse_animate_opacity(svg);
+    let (opacity_values, opacity_key_times, opacity_dur, opacity_begin) =
+        parse_animate_opacity(svg);
 
     // Generate per-frame transforms.
     let transforms: Vec<String> = (0..NUM_FRAMES)
@@ -159,7 +175,13 @@ fn extract_animation(svg: &str) -> (String, Animation) {
     // Strip all <animate*> elements from the SVG.
     let stripped = strip_animations(svg);
 
-    (stripped, Animation { transforms, opacities })
+    (
+        stripped,
+        Animation {
+            transforms,
+            opacities,
+        },
+    )
 }
 
 fn adjust_time(t: f32, dur: f32, begin: f32) -> f32 {
@@ -174,7 +196,14 @@ fn adjust_time(t: f32, dur: f32, begin: f32) -> f32 {
     time / dur // return as fraction of duration
 }
 
-fn parse_animate_transform(svg: &str) -> (Option<String>, Option<Vec<String>>, Option<f32>, Option<f32>) {
+fn parse_animate_transform(
+    svg: &str,
+) -> (
+    Option<String>,
+    Option<Vec<String>>,
+    Option<f32>,
+    Option<f32>,
+) {
     // Find <animateTransform .../>
     let start = match svg.find("<animateTransform") {
         Some(s) => s,
@@ -189,14 +218,23 @@ fn parse_animate_transform(svg: &str) -> (Option<String>, Option<Vec<String>>, O
     let atype = extract_attr(tag, "type");
     let values_str = extract_attr(tag, "values");
     let dur = extract_attr(tag, "dur").and_then(|s| parse_duration(&s));
-    let begin = extract_attr(tag, "begin").and_then(|s| parse_duration(&s)).or(Some(0.0));
+    let begin = extract_attr(tag, "begin")
+        .and_then(|s| parse_duration(&s))
+        .or(Some(0.0));
 
     let values = values_str.map(|s| s.split(';').map(|v| v.trim().to_string()).collect());
 
     (atype, values, dur, begin)
 }
 
-fn parse_animate_opacity(svg: &str) -> (Option<Vec<String>>, Option<Vec<f32>>, Option<f32>, Option<f32>) {
+fn parse_animate_opacity(
+    svg: &str,
+) -> (
+    Option<Vec<String>>,
+    Option<Vec<f32>>,
+    Option<f32>,
+    Option<f32>,
+) {
     // Find <animate .../> (but not <animateTransform>)
     let mut search_start = 0;
     loop {
@@ -225,11 +263,15 @@ fn parse_animate_opacity(svg: &str) -> (Option<Vec<String>>, Option<Vec<f32>>, O
         let values_str = extract_attr(tag, "values");
         let key_times_str = extract_attr(tag, "keyTimes");
         let dur = extract_attr(tag, "dur").and_then(|s| parse_duration(&s));
-        let begin = extract_attr(tag, "begin").and_then(|s| parse_duration(&s)).or(Some(0.0));
+        let begin = extract_attr(tag, "begin")
+            .and_then(|s| parse_duration(&s))
+            .or(Some(0.0));
 
         let values = values_str.map(|s| s.split(';').map(|v| v.trim().to_string()).collect());
         let key_times = key_times_str.map(|s| {
-            s.split(';').filter_map(|v| v.trim().parse::<f32>().ok()).collect()
+            s.split(';')
+                .filter_map(|v| v.trim().parse::<f32>().ok())
+                .collect()
         });
 
         return (values, key_times, dur, begin);
@@ -288,7 +330,11 @@ fn sample_opacity(values: &[String], key_times: Option<&Vec<f32>>, t: f32) -> f3
             for i in 0..kt.len() - 1 {
                 if t >= kt[i] && t <= kt[i + 1] {
                     let range = kt[i + 1] - kt[i];
-                    let frac = if range > 0.0 { (t - kt[i]) / range } else { 0.0 };
+                    let frac = if range > 0.0 {
+                        (t - kt[i]) / range
+                    } else {
+                        0.0
+                    };
                     return floats[i] + (floats[i + 1] - floats[i]) * frac;
                 }
             }
@@ -352,11 +398,7 @@ fn render_svg(svg: &str) -> Option<slint::Image> {
     resvg::render(&tree, transform, &mut pixmap.as_mut());
 
     Some(slint::Image::from_rgba8_premultiplied(
-        slint::SharedPixelBuffer::clone_from_slice(
-            pixmap.data(),
-            ICON_SIZE,
-            ICON_SIZE,
-        ),
+        slint::SharedPixelBuffer::clone_from_slice(pixmap.data(), ICON_SIZE, ICON_SIZE),
     ))
 }
 
@@ -436,7 +478,10 @@ fn ensure_cache_populated() {
     ICON_CACHE.with(|cache| {
         if cache.borrow().is_empty() {
             let mut cache = cache.borrow_mut();
-            let codes = [0, 1, 2, 3, 45, 48, 51, 53, 55, 56, 57, 61, 63, 65, 66, 67, 71, 73, 75, 77, 80, 81, 82, 85, 86, 95, 96, 99];
+            let codes = [
+                0, 1, 2, 3, 45, 48, 51, 53, 55, 56, 57, 61, 63, 65, 66, 67, 71, 73, 75, 77, 80, 81,
+                82, 85, 86, 95, 96, 99,
+            ];
             for code in codes {
                 if let Some(icon) = render_icon(code) {
                     cache.insert(code, icon);

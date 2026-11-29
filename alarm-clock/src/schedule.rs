@@ -241,8 +241,8 @@ impl Schedule {
     ) -> Result<RRuleSet, ScheduleError> {
         // DTSTART: anchor date (or a fixed epoch-ish date for the construction
         // probe) at the wall-clock fire time, in the stored IANA timezone.
-        let anchor = anchor_date
-            .unwrap_or_else(|| chrono::NaiveDate::from_ymd_opt(2000, 1, 1).unwrap());
+        let anchor =
+            anchor_date.unwrap_or_else(|| chrono::NaiveDate::from_ymd_opt(2000, 1, 1).unwrap());
         let dtstart_naive = anchor.and_time(*time_local);
         let dtstart_str = format!("{}", dtstart_naive.format("%Y%m%dT%H%M%S"));
         let tz_name = timezone.to_string();
@@ -305,7 +305,10 @@ mod tests {
     /// Scenario: Daily preset expands to `FREQ=DAILY`; Once has no RRULE.
     #[test]
     fn daily_and_once_presets_map_to_rrule() {
-        assert_eq!(preset_to_rrule(&Preset::Daily).as_deref(), Some("FREQ=DAILY"));
+        assert_eq!(
+            preset_to_rrule(&Preset::Daily).as_deref(),
+            Some("FREQ=DAILY")
+        );
         assert_eq!(preset_to_rrule(&Preset::Once), None);
     }
 
@@ -315,17 +318,15 @@ mod tests {
     #[test]
     fn complex_rrule_is_parsed_but_not_constructed() {
         let time = NaiveTime::from_hms_opt(7, 30, 0).unwrap();
-        let sched = Schedule::recurring(
-            Some("FREQ=MONTHLY;BYDAY=2MO".to_string()),
-            time,
-            Edmonton,
-        )
-        .expect("complex RRULE should parse");
+        let sched = Schedule::recurring(Some("FREQ=MONTHLY;BYDAY=2MO".to_string()), time, Edmonton)
+            .expect("complex RRULE should parse");
 
         assert_eq!(sched.rrule_body(), Some("FREQ=MONTHLY;BYDAY=2MO"));
         // The second Monday of March 2026 is the 9th.
         let after = edt(2026, 3, 1, 0, 0, 0);
-        let next = sched.next_fire(after).expect("should fire on the 2nd Monday");
+        let next = sched
+            .next_fire(after)
+            .expect("should fire on the 2nd Monday");
         assert_eq!(next, edt(2026, 3, 9, 7, 30, 0));
     }
 
@@ -337,12 +338,13 @@ mod tests {
     #[test]
     fn daily_alarm_fires_same_wall_clock_across_spring_forward() {
         let time = NaiveTime::from_hms_opt(7, 30, 0).unwrap();
-        let sched =
-            Schedule::from_preset(&Preset::Daily, time, Edmonton).expect("daily preset");
+        let sched = Schedule::from_preset(&Preset::Daily, time, Edmonton).expect("daily preset");
 
         // Day before spring-forward (still MST, UTC-7).
         let before = edt(2026, 3, 7, 0, 0, 0);
-        let next = sched.next_fire(before).expect("should fire 2026-03-07 07:30");
+        let next = sched
+            .next_fire(before)
+            .expect("should fire 2026-03-07 07:30");
         assert_eq!(next, edt(2026, 3, 7, 7, 30, 0));
         assert_eq!(next.format("%H:%M").to_string(), "07:30");
 
@@ -371,12 +373,13 @@ mod tests {
     #[test]
     fn daily_alarm_fires_same_wall_clock_across_fall_back() {
         let time = NaiveTime::from_hms_opt(7, 30, 0).unwrap();
-        let sched =
-            Schedule::from_preset(&Preset::Daily, time, Edmonton).expect("daily preset");
+        let sched = Schedule::from_preset(&Preset::Daily, time, Edmonton).expect("daily preset");
 
         // Before fall-back (MDT, UTC-6).
         let before = edt(2026, 10, 31, 0, 0, 0);
-        let next = sched.next_fire(before).expect("should fire 2026-10-31 07:30 MDT");
+        let next = sched
+            .next_fire(before)
+            .expect("should fire 2026-10-31 07:30 MDT");
         assert_eq!(next, edt(2026, 10, 31, 7, 30, 0));
         assert_eq!(next.format("%z").to_string(), "-0600");
 
@@ -452,12 +455,13 @@ mod tests {
     #[test]
     fn timezone_stored_alarm_evaluates_in_stored_timezone() {
         let time = NaiveTime::from_hms_opt(7, 30, 0).unwrap();
-        let sched =
-            Schedule::from_preset(&Preset::Daily, time, Edmonton).expect("daily preset");
+        let sched = Schedule::from_preset(&Preset::Daily, time, Edmonton).expect("daily preset");
 
         // `after` in UTC; the schedule must still evaluate in Edmonton.
         let after_utc = UTC.with_ymd_and_hms(2026, 6, 29, 6, 0, 0).unwrap();
-        let next = sched.next_fire(after_utc).expect("should fire in Edmonton tz");
+        let next = sched
+            .next_fire(after_utc)
+            .expect("should fire in Edmonton tz");
         assert_eq!(next, edt(2026, 6, 29, 7, 30, 0));
         // Returned time is in the stored timezone.
         assert_eq!(next.timezone(), Edmonton);

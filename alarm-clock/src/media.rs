@@ -236,8 +236,7 @@ impl<'a> FavoriteStore<'a> {
             )
             .map_err(crate::error::ConfigError::Database)?;
         }
-        tx.commit()
-            .map_err(crate::error::ConfigError::Database)?;
+        tx.commit().map_err(crate::error::ConfigError::Database)?;
         Ok(())
     }
 }
@@ -341,7 +340,10 @@ impl MopidyCall {
         // Mopidy rejects "params": null with -32600 Invalid Request
         // ("'params', if given, must be an array or an object"); void
         // methods send an empty array.
-        Self { method, params: Value::Array(vec![]) }
+        Self {
+            method,
+            params: Value::Array(vec![]),
+        }
     }
 }
 
@@ -541,13 +543,11 @@ pub fn seed_default_favorites(store: &FavoriteStore<'_>) -> crate::error::Result
 /// stream URL was unreliable. CKUA is intentionally omitted from the seeded
 /// defaults (its stream/TuneIn feed has been intermittent) — it remains in
 /// `stations.json` for the web UI to offer once a stable URL is confirmed.
-pub const DEFAULT_FAVORITES: &[(&str, &str, &str)] = &[
-    (
-        "cbc-radio-one-calgary",
-        "CBC Radio One Calgary",
-        "tunein:station:s31103",
-    ),
-];
+pub const DEFAULT_FAVORITES: &[(&str, &str, &str)] = &[(
+    "cbc-radio-one-calgary",
+    "CBC Radio One Calgary",
+    "tunein:station:s31103",
+)];
 
 // ── Tests ───────────────────────────────────────────────────────────────────
 
@@ -783,20 +783,14 @@ mod tests {
             feed_uri_for_browse("podcast+https://example.com/feed.xml"),
             "podcast+https://example.com/feed.xml"
         );
-        assert_eq!(
-            feed_uri_for_browse("podcast:foo"),
-            "podcast:foo"
-        );
+        assert_eq!(feed_uri_for_browse("podcast:foo"), "podcast:foo");
     }
 
     #[test]
     fn browse_feed_call_shape() {
         let call = browse_feed_call("https://example.com/feed.xml");
         assert_eq!(call.method, "library.browse");
-        assert_eq!(
-            call.params["uri"],
-            "podcast+https://example.com/feed.xml"
-        );
+        assert_eq!(call.params["uri"], "podcast+https://example.com/feed.xml");
     }
 
     #[test]
@@ -978,7 +972,11 @@ mod tests {
         let (path, store) = fresh_store();
         seed_default_favorites(&store).unwrap();
         let list = store.list().unwrap();
-        assert_eq!(list.len(), 1, "only CBC seeded (CKUA omitted — feed broken)");
+        assert_eq!(
+            list.len(),
+            1,
+            "only CBC seeded (CKUA omitted — feed broken)"
+        );
         assert_eq!(list[0].name, "CBC Radio One Calgary");
         assert!(matches!(list[0].source, AudioSource::Radio(_)));
         // Idempotent: re-running does not duplicate.

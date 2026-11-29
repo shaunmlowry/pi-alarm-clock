@@ -108,15 +108,15 @@ pub fn liquid_glass_theme() -> Theme {
         variant: ComponentVariant::LiquidGlass,
         light: TokenSet {
             background: c(36, 36, 62),              // deep blue/purple
-            card_background: ca(255, 255, 255, 26),   // rgba(255,255,255,0.1)
-            card_border: ca(255, 255, 255, 46),       // rgba(255,255,255,0.18)
+            card_background: ca(255, 255, 255, 26), // rgba(255,255,255,0.1)
+            card_border: ca(255, 255, 255, 46),     // rgba(255,255,255,0.18)
             card_border_width: 1.0,
             card_shadow_blur: 32.0,
             card_shadow_offset: 8.0,
-            card_shadow_color: ca(31, 38, 135, 94),   // rgba(31,38,135,0.37)
+            card_shadow_color: ca(31, 38, 135, 94), // rgba(31,38,135,0.37)
             card_radius: 24.0,
             text_color: c(255, 255, 255),
-            accent_color: c(255, 107, 107),           // #ff6b6b
+            accent_color: c(255, 107, 107), // #ff6b6b
             clock_face_background: ca(255, 255, 255, 60),
             hand_color: ca(255, 255, 255, 230),
             second_hand_color: ca(255, 100, 100, 204),
@@ -124,7 +124,7 @@ pub fn liquid_glass_theme() -> Theme {
         },
         dark: TokenSet {
             background: c(0, 0, 0),
-            card_background: ca(50, 50, 50, 102),     // rgba(50,50,50,0.4)
+            card_background: ca(50, 50, 50, 102), // rgba(50,50,50,0.4)
             card_border: ca(255, 255, 255, 38),
             card_border_width: 1.0,
             card_shadow_blur: 32.0,
@@ -146,7 +146,7 @@ pub fn neuromorphic_theme() -> Theme {
         name: "Neuromorphic",
         variant: ComponentVariant::Neuromorphic,
         light: TokenSet {
-            background: c(234, 239, 246),             // #eaeff6
+            background: c(234, 239, 246), // #eaeff6
             card_background: c(234, 239, 246),
             card_border: ca(234, 239, 246, 0),
             card_border_width: 0.0,
@@ -164,7 +164,7 @@ pub fn neuromorphic_theme() -> Theme {
             font_family: "sans-serif",
         },
         dark: TokenSet {
-            background: c(36, 36, 36),                // #242424
+            background: c(36, 36, 36), // #242424
             card_background: c(36, 36, 36),
             card_border: ca(36, 36, 36, 0),
             card_border_width: 0.0,
@@ -238,10 +238,15 @@ impl ThemeController {
     }
 
     /// Push weather data to the ThemeGlobal
-    pub fn push_weather(&self, window: &AppWindow, weather_available: bool, weather_data: Option<WeatherSnapshot>) {
+    pub fn push_weather(
+        &self,
+        window: &AppWindow,
+        weather_available: bool,
+        weather_data: Option<WeatherSnapshot>,
+    ) {
         let global = window.global::<ThemeGlobal>();
         global.set_weather_available(weather_available);
-        
+
         if let Some(snapshot) = weather_data {
             // Set the weather data properties
             global.set_weather_temp(snapshot.current_temp.to_string().into());
@@ -253,9 +258,10 @@ impl ThemeController {
             global.set_weather_humidity(snapshot.humidity.to_string().into());
             global.set_weather_wmo_code(snapshot.wmo_code);
             global.set_weather_icon(Self::wmo_code_to_icon(snapshot.wmo_code).into());
-            
+
             // Push the first frame of the animated icon.
-            if let Some(first_frame) = crate::weather_icons::get_icon_first_frame(snapshot.wmo_code) {
+            if let Some(first_frame) = crate::weather_icons::get_icon_first_frame(snapshot.wmo_code)
+            {
                 global.set_weather_icon_image(first_frame);
             }
         }
@@ -288,14 +294,8 @@ impl ThemeController {
     fn persist(&self) {
         if let Ok(conn_guard) = self.shared.lock() {
             let store = ConfigStore::new(&*conn_guard);
-            let _ = store.set(
-                KV_THEME,
-                self.active_theme.name,
-            );
-            let _ = store.set(
-                KV_THEME_MODE,
-                self.mode.as_str(),
-            );
+            let _ = store.set(KV_THEME, self.active_theme.name);
+            let _ = store.set(KV_THEME_MODE, self.mode.as_str());
         }
     }
 
@@ -364,9 +364,7 @@ impl ThemeController {
         global.set_active_theme_name(slint::SharedString::from(self.active_theme.name));
         global.set_active_mode_name(slint::SharedString::from(self.mode.as_str()));
 
-        global.set_is_neuromorphic(
-            self.active_theme.variant == ComponentVariant::Neuromorphic,
-        );
+        global.set_is_neuromorphic(self.active_theme.variant == ComponentVariant::Neuromorphic);
     }
 }
 

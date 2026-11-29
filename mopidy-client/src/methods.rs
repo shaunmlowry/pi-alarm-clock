@@ -106,7 +106,7 @@ impl<'de> serde::Deserialize<'de> for PlaybackState {
 
 // ── playback.play ────────────────────────────────────────────────────────────
 
-/// Request struct for `playback.play(uri)`. 
+/// Request struct for `playback.play(uri)`.
 /// Mopidy expects params `{ uris: [uri] }` when a URI is provided.
 #[derive(Debug, Clone, Default)]
 pub struct PlayRequest {
@@ -118,7 +118,9 @@ pub struct PlayRequest {
 impl PlayRequest {
     /// Create a request for a specific URI.
     pub fn new(uri: impl Into<String>) -> Self {
-        Self { uri: Some(uri.into()) }
+        Self {
+            uri: Some(uri.into()),
+        }
     }
 
     /// Create a request with no explicit URI (re-play current index).
@@ -220,10 +222,14 @@ impl GetTimePositionRequest {
 /// operation instead of scattering free functions.
 pub trait CoreApi {
     /// Return the server version by calling `core.get_version`.
-    fn get_version(&self) -> impl std::future::Future<Output = Result<VersionInfo, MopidyClientError>> + Send;
+    fn get_version(
+        &self,
+    ) -> impl std::future::Future<Output = Result<VersionInfo, MopidyClientError>> + Send;
 
     /// Return the current playback state by calling `core.playback.get_state`.
-    fn get_state(&self) -> impl std::future::Future<Output = Result<PlaybackState, MopidyClientError>> + Send;
+    fn get_state(
+        &self,
+    ) -> impl std::future::Future<Output = Result<PlaybackState, MopidyClientError>> + Send;
 }
 
 /// Convenience trait providing playback-related RPC calls.
@@ -235,13 +241,19 @@ pub trait PlaybackApi {
     ) -> impl std::future::Future<Output = Result<(), MopidyClientError>> + Send;
 
     /// Pause playback by calling `playback.pause`.
-    fn playback_pause(&self) -> impl std::future::Future<Output = Result<(), MopidyClientError>> + Send;
+    fn playback_pause(
+        &self,
+    ) -> impl std::future::Future<Output = Result<(), MopidyClientError>> + Send;
 
     /// Resume playback by calling `playback.resume`.
-    fn playback_resume(&self) -> impl std::future::Future<Output = Result<(), MopidyClientError>> + Send;
+    fn playback_resume(
+        &self,
+    ) -> impl std::future::Future<Output = Result<(), MopidyClientError>> + Send;
 
     /// Stop playback by calling `playback.stop`.
-    fn playback_stop(&self) -> impl std::future::Future<Output = Result<(), MopidyClientError>> + Send;
+    fn playback_stop(
+        &self,
+    ) -> impl std::future::Future<Output = Result<(), MopidyClientError>> + Send;
 
     /// Set the mixer volume (clamped 0..=100) by calling `playback.set_volume`.
     fn playback_set_volume(
@@ -250,7 +262,9 @@ pub trait PlaybackApi {
     ) -> impl std::future::Future<Output = Result<(), MopidyClientError>> + Send;
 
     /// Query the current playback state by calling `playback.get_state`.
-    fn playback_get_state(&self) -> impl std::future::Future<Output = Result<PlaybackState, MopidyClientError>> + Send;
+    fn playback_get_state(
+        &self,
+    ) -> impl std::future::Future<Output = Result<PlaybackState, MopidyClientError>> + Send;
 
     /// Query the current playback time position (milliseconds) by calling
     /// `playback.get_time_position`.
@@ -347,7 +361,9 @@ impl PlaybackApi for MopidyWsClient {
             return Err(MopidyClientError::NotConnected);
         }
         let _req = GetTimePositionRequest::default();
-        let reply_msg = self.send_and_await("playback.get_time_position", None).await?;
+        let reply_msg = self
+            .send_and_await("playback.get_time_position", None)
+            .await?;
         Ok(parse_or_error::<u32>(reply_msg)?)
     }
 }
@@ -465,7 +481,10 @@ pub trait TracklistApi {
 }
 
 impl TracklistApi for MopidyWsClient {
-    async fn tracklist_add(&self, uris: Vec<String>) -> Result<TracklistAddReply, MopidyClientError> {
+    async fn tracklist_add(
+        &self,
+        uris: Vec<String>,
+    ) -> Result<TracklistAddReply, MopidyClientError> {
         if !self.is_connected() {
             return Err(MopidyClientError::NotConnected);
         }
@@ -504,7 +523,9 @@ impl TracklistApi for MopidyWsClient {
 
 /// Extract the `result` from a JSON-RPC [`JsonRpcMessage`] and
 /// deserialise it into the target type `R`.
-fn parse_or_error<R: serde::de::DeserializeOwned>(msg: JsonRpcMessage) -> Result<R, TransportError> {
+fn parse_or_error<R: serde::de::DeserializeOwned>(
+    msg: JsonRpcMessage,
+) -> Result<R, TransportError> {
     match msg.result.or_else(|| msg.error.clone()) {
         Some(val) => {
             if let Some(err_details) = msg.error {
@@ -528,8 +549,7 @@ mod tests {
     #[test]
     fn version_info_deserialises_from_string() {
         let json = serde_json::json!("3.4.1");
-        let info: VersionInfo =
-            serde_json::from_value(json).expect("deserialize VersionInfo");
+        let info: VersionInfo = serde_json::from_value(json).expect("deserialize VersionInfo");
         assert_eq!(info.version, "3.4.1");
     }
 
@@ -538,24 +558,21 @@ mod tests {
     #[test]
     fn get_state_returns_playing() {
         let json = serde_json::json!("PLAYING");
-        let state: PlaybackState =
-            serde_json::from_value(json).expect("deserialize PlaybackState");
+        let state: PlaybackState = serde_json::from_value(json).expect("deserialize PlaybackState");
         assert_eq!(state, PlaybackState::Playing);
     }
 
     #[test]
     fn get_state_returns_paused() {
         let json = serde_json::json!("PAUSED");
-        let state: PlaybackState =
-            serde_json::from_value(json).expect("deserialize PlaybackState");
+        let state: PlaybackState = serde_json::from_value(json).expect("deserialize PlaybackState");
         assert_eq!(state, PlaybackState::Paused);
     }
 
     #[test]
     fn get_state_returns_stopped() {
         let json = serde_json::json!("STOPPED");
-        let state: PlaybackState =
-            serde_json::from_value(json).expect("deserialize PlaybackState");
+        let state: PlaybackState = serde_json::from_value(json).expect("deserialize PlaybackState");
         assert_eq!(state, PlaybackState::Stopped);
     }
 
@@ -628,7 +645,10 @@ mod tests {
         let params = req.to_jsonrpc_params();
         assert!(params.is_some());
         let p = params.unwrap();
-        assert_eq!(p.get("uris").unwrap().as_array().unwrap()[0], "file:///path/to/track.mp3");
+        assert_eq!(
+            p.get("uris").unwrap().as_array().unwrap()[0],
+            "file:///path/to/track.mp3"
+        );
     }
 
     #[test]
@@ -704,8 +724,7 @@ mod tests {
     #[test]
     fn playback_get_state_deserializes_playing() {
         let json = serde_json::json!("PLAYING");
-        let state: PlaybackState =
-            serde_json::from_value(json).expect("deserialize PlaybackState");
+        let state: PlaybackState = serde_json::from_value(json).expect("deserialize PlaybackState");
         assert_eq!(state, PlaybackState::Playing);
     }
 
@@ -714,8 +733,7 @@ mod tests {
     #[test]
     fn playback_get_time_position_deserializes_milliseconds() {
         let json = serde_json::json!(45230);
-        let ms: u32 =
-            serde_json::from_value(json).expect("deserialize u32");
+        let ms: u32 = serde_json::from_value(json).expect("deserialize u32");
         assert_eq!(ms, 45_230u32);
     }
 
@@ -793,8 +811,7 @@ mod tests {
             ])),
             error: None,
         };
-        let reply: TracklistAddReply =
-            parse_or_error(msg).expect("acknowledged reply");
+        let reply: TracklistAddReply = parse_or_error(msg).expect("acknowledged reply");
         assert_eq!(reply, TracklistAddReply);
     }
 
@@ -804,14 +821,20 @@ mod tests {
     fn set_repeat_request_serializes_true() {
         let req = SetRepeatRequest::new(true);
         assert_eq!(req.repeat, true);
-        assert_eq!(req.to_jsonrpc_params(), serde_json::json!({ "repeat": true }));
+        assert_eq!(
+            req.to_jsonrpc_params(),
+            serde_json::json!({ "repeat": true })
+        );
     }
 
     #[test]
     fn set_repeat_request_serializes_false() {
         let req = SetRepeatRequest::new(false);
         assert_eq!(req.repeat, false);
-        assert_eq!(req.to_jsonrpc_params(), serde_json::json!({ "repeat": false }));
+        assert_eq!(
+            req.to_jsonrpc_params(),
+            serde_json::json!({ "repeat": false })
+        );
     }
 
     // ── tracklist.set_shuffle request serialization (task 4.5) ──────
@@ -820,14 +843,20 @@ mod tests {
     fn set_shuffle_request_serializes_true() {
         let req = SetShuffleRequest::new(true);
         assert_eq!(req.shuffle, true);
-        assert_eq!(req.to_jsonrpc_params(), serde_json::json!({ "shuffle": true }));
+        assert_eq!(
+            req.to_jsonrpc_params(),
+            serde_json::json!({ "shuffle": true })
+        );
     }
 
     #[test]
     fn set_shuffle_request_serializes_false() {
         let req = SetShuffleRequest::new(false);
         assert_eq!(req.shuffle, false);
-        assert_eq!(req.to_jsonrpc_params(), serde_json::json!({ "shuffle": false }));
+        assert_eq!(
+            req.to_jsonrpc_params(),
+            serde_json::json!({ "shuffle": false })
+        );
     }
 
     // ── tracklist.set_repeat / set_shuffle reply deserialization (task 4.5)
