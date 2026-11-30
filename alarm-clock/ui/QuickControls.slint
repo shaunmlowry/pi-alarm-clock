@@ -84,13 +84,17 @@ export component QuickControls inherits Rectangle {
                             if vol-ta.pressed {
                                 let fx = max(0, vol-ta.mouse_x / 1px);
                                 let w = vol-track.width / 1px;
-                                root.volume-changed(clamp(fx * 100 / max(1, w), 0, 100));
+                                let v = clamp(fx * 100 / max(1, w), 0, 100);
+                                ThemeGlobal.quick-volume = v;
+                                root.volume-changed(v);
                             }
                         }
                         clicked => {
                             let fx = max(0, vol-ta.mouse_x / 1px);
                             let w = vol-track.width / 1px;
-                            root.volume-changed(clamp(fx * 100 / max(1, w), 0, 100));
+                            let v = clamp(fx * 100 / max(1, w), 0, 100);
+                            ThemeGlobal.quick-volume = v;
+                            root.volume-changed(v);
                         }
                     }
                     Rectangle {
@@ -123,13 +127,17 @@ export component QuickControls inherits Rectangle {
                             if bright-ta.pressed {
                                 let fx = max(0, bright-ta.mouse_x / 1px);
                                 let w = bright-track.width / 1px;
-                                root.brightness-changed(clamp(fx * 100 / max(1, w), 0, 100));
+                                let v = clamp(fx * 100 / max(1, w), 0, 100);
+                                ThemeGlobal.quick-brightness = v;
+                                root.brightness-changed(v);
                             }
                         }
                         clicked => {
                             let fx = max(0, bright-ta.mouse_x / 1px);
                             let w = bright-track.width / 1px;
-                            root.brightness-changed(clamp(fx * 100 / max(1, w), 0, 100));
+                            let v = clamp(fx * 100 / max(1, w), 0, 100);
+                            ThemeGlobal.quick-brightness = v;
+                            root.brightness-changed(v);
                         }
                     }
                     Rectangle {

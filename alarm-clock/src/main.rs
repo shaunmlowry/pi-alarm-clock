@@ -185,6 +185,14 @@ pub struct MediaState {
     pub overlay_visible: bool,
     /// Overlay idle-dismiss deadline (5 s from last interaction).
     pub overlay_idle_deadline: Option<std::time::Instant>,
+    /// Last volume value set via the quick-controls slider (0..=100). Source of
+    /// truth for the volume slider so the per-second UI push does not fight a
+    /// drag by writing back a stale value.
+    pub quick_volume: u8,
+    /// When the user last interacted with a quick-controls slider. While the
+    /// overlay is visible and this is recent, `push_media_to_ui` leaves the
+    /// slider values alone so the thumbs track the finger smoothly.
+    pub quick_last_interaction: Option<std::time::Instant>,
 }
 
 impl Default for MediaState {
@@ -200,6 +208,8 @@ impl Default for MediaState {
             caps: crate::media::TransportCaps::default(),
             overlay_visible: false,
             overlay_idle_deadline: None,
+            quick_volume: 50,
+            quick_last_interaction: None,
         }
     }
 }
@@ -1320,9 +1330,16 @@ fn push_media_to_ui(
         global.set_media_caps_seek(ms.caps.seek);
 
         global.set_quick_controls_visible(ms.overlay_visible);
+        // While the overlay is open the sliders are driven by the user's
+        // drags (and kept in sync by the change callbacks). Do not overwrite
+        // them here, or the thumb snaps back to the backend value mid-drag.
+        if !ms.overlay_visible {
+            global.set_quick_volume(ms.quick_volume as i32);
+        }
         if let Ok(dc) = dc.lock() {
-            global.set_quick_volume(dc.current_brightness() as i32);
-            global.set_quick_brightness(dc.current_brightness() as i32);
+            if !ms.overlay_visible {
+                global.set_quick_brightness(dc.current_brightness() as i32);
+            }
             global.set_display_always_off(dc.always_off());
             global.set_bedtime_max_brightness(dc.bedtime_max_brightness() as i32);
         }
@@ -1857,6 +1874,7 @@ fn wire_ui_callbacks(
     {
         let dc_ref = Arc::clone(&display_ctl);
         let media_ref = Arc::clone(&media_state);
+        let weak = app_window.as_weak();
         app_window.on_quick_controls_requested(move || {
             protected_tick(|| {
                 if let Ok(mut dc) = dc_ref.lock() {
@@ -1866,6 +1884,17 @@ fn wire_ui_callbacks(
                     ms.overlay_visible = true;
                     ms.overlay_idle_deadline =
                         Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
+                }
+                // Seed the sliders from the current state so they open at the
+                // right position (they are then left alone until dismissal).
+                if let Some(w) = weak.upgrade() {
+                    let global = w.global::<ThemeGlobal>();
+                    if let Ok(ms) = media_ref.lock() {
+                        global.set_quick_volume(ms.quick_volume as i32);
+                    }
+                    if let Ok(dc) = dc_ref.lock() {
+                        global.set_quick_brightness(dc.current_brightness() as i32);
+                    }
                 }
             });
         });
@@ -1885,8 +1914,16 @@ fn wire_ui_callbacks(
         });
 
         let cmd_tx = cmd_sender.clone();
+        let media_ref = Arc::clone(&media_state);
         app_window.on_quick_volume_changed(move |vol| {
             protected_tick(|| {
+                let vol = vol.clamp(0, 100) as u8;
+                if let Ok(mut ms) = media_ref.lock() {
+                    ms.quick_volume = vol;
+                    // Keep the overlay open while the user is dragging.
+                    ms.overlay_idle_deadline =
+                        Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
+                }
                 let _ = cmd_tx.try_send(Cmd::CallMopidy {
                     method: "playback.set_volume".to_string(),
                     params: serde_json::json!({ "volume": vol }),
@@ -1895,10 +1932,16 @@ fn wire_ui_callbacks(
         });
 
         let dc_ref = Arc::clone(&display_ctl);
+        let media_ref = Arc::clone(&media_state);
         app_window.on_quick_brightness_changed(move |b| {
             protected_tick(|| {
                 if let Ok(mut dc) = dc_ref.lock() {
-                    dc.set_brightness_target(b as u8);
+                    // Apply immediately so the screen tracks the finger.
+                    dc.set_brightness_immediate(b.clamp(0, 100) as u8);
+                }
+                if let Ok(mut ms) = media_ref.lock() {
+                    ms.overlay_idle_deadline =
+                        Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
                 }
             });
         });

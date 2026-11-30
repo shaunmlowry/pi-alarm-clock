@@ -335,6 +335,14 @@ impl DynamicBrightness {
         self.target = target;
     }
 
+    /// Jump straight to `target` with no interpolation.
+    fn set_immediate(&mut self, target: f64) {
+        self.target = target;
+        self.current = target;
+        self.ramp_start_target = target;
+        self.ramp_start = Instant::now();
+    }
+
     /// Configured target level (percentage), used to report the brightness floor.
     fn target(&self) -> u8 {
         self.target.round().clamp(1.0, 100.0) as u8
@@ -453,6 +461,14 @@ impl DisplayController {
 
     pub fn set_brightness_target(&mut self, target: u8) {
         self.dynamic.set_target(target.min(100) as f64);
+    }
+
+    /// Apply a brightness level immediately (no 120 s ramp). Used by the
+    /// quick-controls slider so the screen tracks the finger directly instead
+    /// of drifting toward the target over minutes.
+    pub fn set_brightness_immediate(&mut self, target: u8) {
+        self.dynamic.set_immediate(target.min(100) as f64);
+        self.refresh();
     }
 
     pub fn current_brightness(&self) -> u8 {
@@ -1178,9 +1194,24 @@ mod tests {
     }
 
     #[test]
+    fn interpolator_set_immediate_jumps_to_target() {
+        let mut db = DynamicBrightness::new(60.0);
+        db.set_immediate(30.0);
+        // No tick needed: current is already at the target.
+        assert_eq!(
+            db.level(),
+            30,
+            "set_immediate should jump straight to target"
+        );
+        // A subsequent tick stays at target rather than ramping.
+        let later = Instant::now() + Duration::from_millis(50);
+        db.tick(later);
+        assert_eq!(db.level(), 30);
+    }
+
+    #[test]
     fn interpolator_level_is_clamped_and_never_zero() {
-        let mut db = DynamicBrightness::new(0.4);
-        // A sub-1.0 current (e.g. mid-ramp from off) never truncates to 0.
+        let mut db = DynamicBrightness::new(0.4); // A sub-1.0 current (e.g. mid-ramp from off) never truncates to 0.
         assert_eq!(db.level(), 1, "level must clamp to at least 1%");
         db.set_target(150.0);
         let later = Instant::now() + Duration::from_secs(300);
