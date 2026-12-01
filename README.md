@@ -20,6 +20,23 @@ The controller writes two sysfs attributes:
 `bl_power` is used only for power state transitions (bedtime off, wake-on-touch).
 Brightness modulation (strobe, dynamic, override) uses `brightness` only.
 
+### Permissions
+
+The service runs as an unprivileged user, so it needs write access to both
+sysfs nodes. On some panels (including the official 7" touchscreen) only
+`brightness` is group-writable — `bl_power` is root-owned, which makes
+power-off silently fail. Install the bundled udev rule to grant the `video`
+group access and make sure the service user is in that group:
+
+```sh
+sudo cp dist/99-backlight.rules /etc/udev/rules.d/
+sudo udevadm control --reload-rules
+sudo udevadm trigger --subsystem-match=backlight
+```
+
+If `bl_power` still can't be written, the controller falls back to setting
+`brightness` to 0 so the screen goes dark regardless.
+
 ## RTC / fake-hwclock
 
 The Pi has no RTC battery. On boot, `fake-hwclock` restores the last-shutdown

@@ -60,11 +60,18 @@ impl BacklightHandle {
         }
     }
 
-    fn set_bl_power(&self, on: bool) {
+    /// Write `bl_power` (0 = on, 1 = off). Returns `true` on success so the
+    /// caller can fall back to zeroing `brightness` when the attribute is not
+    /// writable by the app's user (e.g. the panel exposes it root-owned).
+    fn set_bl_power(&self, on: bool) -> bool {
         let p = self.path.join("bl_power");
         let val = if on { "0" } else { "1" };
-        if let Err(e) = fs::write(&p, val) {
-            warn!("display: failed to write bl_power {val}: {e}");
+        match fs::write(&p, val) {
+            Ok(()) => true,
+            Err(e) => {
+                warn!("display: failed to write bl_power {val}: {e}");
+                false
+            }
         }
     }
 
@@ -791,7 +798,14 @@ impl DisplayController {
         }
         self.display_on = false;
         if let Some(ref bh) = self.backlight {
-            bh.set_bl_power(false);
+            // `bl_power` is the spec'd power transition, but on some panels it
+            // is root-owned while `brightness` is group-writable. If we cannot
+            // power the panel down that way, zero the backlight instead so the
+            // screen still goes dark rather than staying lit all night.
+            if !bh.set_bl_power(false) {
+                bh.set_brightness(0);
+                self.current_brightness = 0;
+            }
         }
     }
 

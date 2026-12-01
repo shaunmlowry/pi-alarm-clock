@@ -1,0 +1,13 @@
+# Grant the `video` group write access to the panel backlight sysfs nodes.
+#
+# On the official Raspberry Pi 7" touchscreen (10-0045), `brightness` ships
+# group-writable by `video` but `bl_power` is root-only. The alarm-clock
+# service runs as an unprivileged user in the `video` group, so without this
+# rule its `bl_power` write fails and the screen never powers off.
+#
+# Install to /etc/udev/rules.d/99-backlight.rules, then:
+#   sudo udevadm control --reload-rules
+#   sudo udevadm trigger --subsystem-match=backlight
+
+SUBSYSTEM=="backlight", ACTION=="add", RUN+="/bin/chgrp video /sys/class/backlight/%k/brightness /sys/class/backlight/%k/bl_power"
+SUBSYSTEM=="backlight", ACTION=="add", RUN+="/bin/chmod g+w /sys/class/backlight/%k/brightness /sys/class/backlight/%k/bl_power"

@@ -22,8 +22,11 @@ Restart=on-failure
 RestartSec=5s
 # No WatchdogSec in slice 0 — wiring sd_notify(WATCHDOG=1) into the Slint
 # tick is a separate, deferred decision (Design D10).
+# The `video` group owns the panel backlight attributes; membership is required
+# for brightness and bl_power (power-off) writes. See dist/99-backlight.rules.
 User=alarm-clock
 Group=alarm-clock
+SupplementaryGroups=video
 
 [Install]
 WantedBy=multi-user.target
